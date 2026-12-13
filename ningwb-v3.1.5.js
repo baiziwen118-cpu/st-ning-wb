@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.1.4';
+  const VERSION = '3.1.5';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
   const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
@@ -1545,6 +1545,7 @@
     }
     if (nextEnabled && parentFolder && parentFolder.muted) {
       parentFolder.muted = false;
+      parentFolder.savedStates = {};
       saveStore();
     }
     renderModalContent(true);
@@ -2186,6 +2187,7 @@
       });
 
       f.muted = false;
+      f.savedStates = {};
       saveStore();
 
       memberEntries.forEach((e) => {
@@ -3136,8 +3138,9 @@
         if (uids.length === 0) continue;
         const anyOn = uids.some((id) => enabledMap.get(id));
         const nextMuted = !anyOn;
-        if (Boolean(f.muted) !== nextMuted) {
+        if (Boolean(f.muted) !== nextMuted || (f.savedStates && Object.keys(f.savedStates).length > 0)) {
           f.muted = nextMuted;
+          f.savedStates = {};
           folderTouched = true;
         }
       }
