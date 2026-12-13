@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.1.1';
+  const VERSION = '3.1.2';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
   const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
@@ -224,6 +224,9 @@
     expandedPresetIds: new Set(),
     showBookAuditBar: false,
     batchMoveFolderId: '',
+    batchNewFolderOpen: false,
+    batchNewFolderName: '',
+    batchNewFolderExclusive: false,
     crossFindQuery: '',
     crossFindLoading: false,
     crossFindProgress: '',
@@ -2875,6 +2878,39 @@
     renderModalContent(true);
   }
 
+  function batchQuickCreateFolder() {
+    const uids = Array.from(state.batchSelectedUids);
+    if (uids.length === 0) {
+      notify('请先勾选至少一条世界书', 'warning');
+      return;
+    }
+    const bookData = getBookData(state.currentBook);
+    const cleanName = (state.batchNewFolderName || '').trim() || `分组 ${bookData.folders.length + 1}`;
+    const uidSet = new Set(uids);
+
+    // 从其他旧文件夹移出
+    bookData.folders.forEach((f) => {
+      if (Array.isArray(f.uids)) f.uids = f.uids.filter((id) => !uidSet.has(id));
+    });
+
+    bookData.folders.push({
+      id: 'f_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+      name: cleanName,
+      exclusive: Boolean(state.batchNewFolderExclusive),
+      uids,
+      collapsed: true,
+      muted: false,
+      savedStates: {},
+    });
+    saveStore();
+    state.batchSelectedUids.clear();
+    state.batchNewFolderOpen = false;
+    state.batchNewFolderName = '';
+    state.batchNewFolderExclusive = false;
+    notify(`已新建文件夹「${cleanName}」并放入 ${uids.length} 条`, 'success');
+    renderModalContent(true);
+  }
+
   function computeCurrentBookAudit() {
     const empties = [];
     const contentMap = new Map();
@@ -3395,6 +3431,9 @@
 
     const bodyEl = root.querySelector('#nnwb-body');
     const savedScroll = preserveScroll && bodyEl ? bodyEl.scrollTop : 0;
+    const savedInnerScrolls = preserveScroll
+      ? Array.from(root.querySelectorAll('.nnwb-copy-targets')).map((el) => el.scrollTop)
+      : [];
 
     const headerTitle =
       state.view === 'home'
@@ -3440,6 +3479,12 @@
 
     bindDynamicInputEvents(root);
     bodyEl.scrollTop = preserveScroll ? savedScroll : 0;
+    if (preserveScroll && savedInnerScrolls.length > 0) {
+      const nextInners = root.querySelectorAll('.nnwb-copy-targets');
+      nextInners.forEach((el, idx) => {
+        if (savedInnerScrolls[idx] != null) el.scrollTop = savedInnerScrolls[idx];
+      });
+    }
   }
 
   function renderHomeView() {
@@ -4078,7 +4123,7 @@
       const bCandidates = state.allNames.filter((n) => !bq || n.toLowerCase().includes(bq)).slice(0, 50);
       const bTargetCount = state.batchCopyTargets.size;
       return `
-        <div class="nnwb-card">
+        <div class="nnwb-card" style="position:sticky; top:0; z-index:6; box-shadow: 0 6px 18px rgba(0,0,0,0.28);">
           <div class="nnwb-toolbar" style="justify-content:space-between;">
             <span>已选 <b>${selCount}</b> 条</span>
             <div style="display:flex; gap:6px;">
@@ -4095,11 +4140,14 @@
             <button type="button" class="nnwb-btn nnwb-btn-sm ${state.batchCopyOpen ? 'nnwb-btn-primary' : ''}" data-action="toggle-batch-copy" ${selCount === 0 ? 'disabled' : ''}>复制到其他书</button>
             <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-danger" data-action="batch-delete" ${selCount === 0 ? 'disabled' : ''}>批量删除</button>
           </div>
-          ${
-            (bookData.folders || []).length > 0
-              ? `<div class="nnwb-toolbar">
-                  <select class="nnwb-select" id="nnwb-batch-folder-sel" style="flex:1; padding:5px 8px; font-size:12px;">
-                    <option value="">选择要移入的文件夹...</option>
+          <div class="nnwb-toolbar">
+            <button type="button" class="nnwb-btn nnwb-btn-sm ${state.batchNewFolderOpen ? 'nnwb-btn-primary' : ''}" data-action="toggle-batch-new-folder" ${
+              selCount === 0 ? 'disabled' : ''
+            }>📁+ 选中直接新建文件夹</button>
+            ${
+              (bookData.folders || []).length > 0
+                ? `<select class="nnwb-select" id="nnwb-batch-folder-sel" style="flex:1; min-width:120px; padding:5px 8px; font-size:12px;">
+                    <option value="">移入已有文件夹...</option>
                     ${bookData.folders
                       .map(
                         (f) =>
@@ -4108,11 +4156,27 @@
                           )}</option>`
                       )
                       .join('')}
-                    <option value="__none__" ${state.batchMoveFolderId === '__none__' ? 'selected' : ''}>📄 移出文件夹（回到未分组）</option>
+                    <option value="__none__" ${state.batchMoveFolderId === '__none__' ? 'selected' : ''}>📄 移出文件夹</option>
                   </select>
                   <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="batch-move-folder" ${
                     selCount === 0 || !state.batchMoveFolderId ? 'disabled' : ''
-                  }>移入</button>
+                  }>移入</button>`
+                : ''
+            }
+          </div>
+          ${
+            state.batchNewFolderOpen
+              ? `<div style="display:flex; flex-direction:column; gap:6px; border-top:1px dashed var(--nn-border); padding-top:8px;">
+                  <input type="text" class="nnwb-input" id="nnwb-batch-new-folder-name" placeholder="输入新文件夹名称（如：服装 / 文风）..." value="${escapeHtml(
+                    state.batchNewFolderName
+                  )}" />
+                  <div class="nnwb-toolbar" style="justify-content:space-between;">
+                    <label class="nnwb-rec-item" data-action="toggle-batch-new-folder-exc">
+                      <div class="nnwb-switch ${state.batchNewFolderExclusive ? 'on' : ''}"></div>
+                      <span>单选互斥（多选一）</span>
+                    </label>
+                    <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="confirm-batch-new-folder">✅ 创建并放入 ${selCount} 条</button>
+                  </div>
                 </div>`
               : ''
           }
@@ -5547,6 +5611,14 @@
         renderModalContent(true);
       } else if (action === 'batch-move-folder') {
         batchMoveSelectedToFolder(state.batchMoveFolderId);
+      } else if (action === 'toggle-batch-new-folder') {
+        state.batchNewFolderOpen = !state.batchNewFolderOpen;
+        renderModalContent(true);
+      } else if (action === 'toggle-batch-new-folder-exc') {
+        state.batchNewFolderExclusive = !state.batchNewFolderExclusive;
+        renderModalContent(true);
+      } else if (action === 'confirm-batch-new-folder') {
+        batchQuickCreateFolder();
       } else if (action === 'cross-run-find') {
         runCrossFindEntries();
       } else if (action === 'cross-find-toggle') {
@@ -5936,6 +6008,9 @@
     root.querySelector('#nnwb-batch-folder-sel')?.addEventListener('change', (e) => {
       state.batchMoveFolderId = e.target.value;
       renderModalContent(true);
+    });
+    root.querySelector('#nnwb-batch-new-folder-name')?.addEventListener('input', (e) => {
+      state.batchNewFolderName = e.target.value;
     });
     root.querySelector('#nnwb-cross-find-input')?.addEventListener('input', (e) => {
       state.crossFindQuery = e.target.value;
