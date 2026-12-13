@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.1.2';
+  const VERSION = '3.1.4';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
   const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
@@ -1013,6 +1013,19 @@
       }
       .nnwb-card > * { margin-bottom: 10px; }
       .nnwb-card > *:last-child { margin-bottom: 0; }
+      .nnwb-batch-sticky {
+        position: sticky;
+        top: 0;
+        z-index: 6;
+        background: var(--nn-surface);
+        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32);
+      }
+      #${ROOT_ID}[data-theme="glass-dark"] .nnwb-batch-sticky {
+        background: rgba(22, 27, 40, 0.92);
+        backdrop-filter: blur(18px) saturate(160%);
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        border-color: rgba(255, 255, 255, 0.26);
+      }
       .nnwb-toolbar {
         display: flex;
         flex-wrap: wrap;
@@ -2159,25 +2172,18 @@
         await refreshCurrentBook(true);
       }
     } else {
-      // 重新打开：恢复记住的原开关状态；若之前全关，则普通组全开 / 单选组开第一条
+      // 重新打开：严格按关闭前记住的开关状态恢复（关闭前若为 0 个开启，恢复后仍保持 0 个开启，不擅自打开任何条目）
       const saved = f.savedStates || {};
-      const hasAnySavedOn = memberEntries.some((e) => Boolean(saved[e.uid]));
       const nextStateMap = {};
-      if (hasAnySavedOn) {
-        let keptFirst = false;
-        memberEntries.forEach((e) => {
-          let on = Boolean(saved[e.uid]);
-          if (f.exclusive && on) {
-            if (keptFirst) on = false;
-            else keptFirst = true;
-          }
-          nextStateMap[e.uid] = on;
-        });
-      } else {
-        memberEntries.forEach((e, idx) => {
-          nextStateMap[e.uid] = f.exclusive ? idx === 0 : true;
-        });
-      }
+      let keptFirst = false;
+      memberEntries.forEach((e) => {
+        let on = Boolean(saved[e.uid]);
+        if (f.exclusive && on) {
+          if (keptFirst) on = false;
+          else keptFirst = true;
+        }
+        nextStateMap[e.uid] = on;
+      });
 
       f.muted = false;
       saveStore();
@@ -4123,7 +4129,7 @@
       const bCandidates = state.allNames.filter((n) => !bq || n.toLowerCase().includes(bq)).slice(0, 50);
       const bTargetCount = state.batchCopyTargets.size;
       return `
-        <div class="nnwb-card" style="position:sticky; top:0; z-index:6; box-shadow: 0 6px 18px rgba(0,0,0,0.28);">
+        <div class="nnwb-card nnwb-batch-sticky">
           <div class="nnwb-toolbar" style="justify-content:space-between;">
             <span>已选 <b>${selCount}</b> 条</span>
             <div style="display:flex; gap:6px;">
