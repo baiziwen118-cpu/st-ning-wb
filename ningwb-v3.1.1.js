@@ -1,8 +1,9 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.0.0';
+  const VERSION = '3.1.1';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
+  const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
   const ROOT_ID = 'nnwb-root';
   const STYLE_ID = 'nnwb-style';
@@ -62,6 +63,10 @@
       right: 16,
       bottom: null,
     },
+    floatingIcon: '📖',
+    floatingSize: 44,
+    floatingIdleOpacity: 30,
+    entryViewMode: 'folder',
     favorites: [],
     scanConfig: {
       mode: 'whitelist',
@@ -86,16 +91,34 @@
         }
       }
       if (!raw) {
-        raw = WIN.localStorage.getItem(STORAGE_KEY) || WIN.localStorage.getItem(LEGACY_STORAGE_KEY);
+        raw =
+          WIN.localStorage.getItem(STORAGE_KEY) ||
+          WIN.localStorage.getItem(BACKUP_STORAGE_KEY) ||
+          WIN.localStorage.getItem(LEGACY_STORAGE_KEY);
       }
       if (!raw) return structuredClone(DEFAULT_STORE);
       const parsed = JSON.parse(raw);
+      // 自动同步一份安全副本，防止异常覆盖
+      try {
+        const hasData =
+          (parsed.books && Object.keys(parsed.books).length > 0) ||
+          (Array.isArray(parsed.favorites) && parsed.favorites.length > 0);
+        if (hasData) {
+          WIN.localStorage.setItem(BACKUP_STORAGE_KEY, JSON.stringify(parsed));
+        }
+      } catch {
+        // ignore
+      }
       return {
         theme: ['light', 'dark', 'glass-dark'].includes(parsed.theme) ? parsed.theme : DEFAULT_STORE.theme,
         glassOpacity: Number.isFinite(Number(parsed.glassOpacity)) ? Math.max(15, Math.min(85, Number(parsed.glassOpacity))) : DEFAULT_STORE.glassOpacity,
         glassBlur: Number.isFinite(Number(parsed.glassBlur)) ? Math.max(4, Math.min(32, Number(parsed.glassBlur))) : DEFAULT_STORE.glassBlur,
         buttons: { ...DEFAULT_STORE.buttons, ...(parsed.buttons || {}) },
         floatingPos: { ...DEFAULT_STORE.floatingPos, ...(parsed.floatingPos || {}) },
+        floatingIcon: typeof parsed.floatingIcon === 'string' && parsed.floatingIcon.trim() ? parsed.floatingIcon.trim().slice(0, 4) : DEFAULT_STORE.floatingIcon,
+        floatingSize: Number.isFinite(Number(parsed.floatingSize)) ? Math.max(34, Math.min(60, Number(parsed.floatingSize))) : DEFAULT_STORE.floatingSize,
+        floatingIdleOpacity: Number.isFinite(Number(parsed.floatingIdleOpacity)) ? Math.max(10, Math.min(85, Number(parsed.floatingIdleOpacity))) : DEFAULT_STORE.floatingIdleOpacity,
+        entryViewMode: parsed.entryViewMode === 'flat' ? 'flat' : 'folder',
         favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
         scanConfig: {
           mode: ['whitelist', 'blacklist', 'all'].includes(parsed.scanConfig?.mode)
@@ -197,6 +220,14 @@
     crossBatchExpandedBooks: new Set(),
     crossBatchEditTarget: null,
     showBookExportBar: false,
+    // v3.1: 预设展开预览、本Book体检清理、批量移入文件夹、跨书找条目
+    expandedPresetIds: new Set(),
+    showBookAuditBar: false,
+    batchMoveFolderId: '',
+    crossFindQuery: '',
+    crossFindLoading: false,
+    crossFindProgress: '',
+    crossFindResults: null,
     editingPreset: null,
     presetEntrySearch: '',
     replaceSubTab: 'single',
@@ -853,9 +884,45 @@
         background: var(--nn-accent-soft);
         color: var(--nn-accent);
         white-space: nowrap;
-        max-width: 140px;
+        flex-shrink: 0;
+        max-width: 160px;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+      .nnwb-folder-head {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        padding: 10px 12px;
+      }
+      .nnwb-folder-top {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .nnwb-folder-title {
+        font-weight: 600;
+        font-size: 13.5px;
+        cursor: pointer;
+        flex: 1;
+        min-width: 0;
+        word-break: break-word;
+        line-height: 1.4;
+      }
+      .nnwb-folder-bottom {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-left: 42px;
+      }
+      .nnwb-folder-meta {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex-wrap: wrap;
       }
       .nnwb-badge-clickable { cursor: pointer; }
       .nnwb-badge-blue { background: rgba(110, 155, 220, 0.22); color: #8ab4f8; }
@@ -1032,12 +1099,20 @@
         transition: left 0.22s ease, right 0.22s ease, top 0.22s ease, opacity 0.3s ease, transform 0.28s ease !important;
       }
       #${FLOAT_BTN_ID}.nnwb-float-idle-left {
-        opacity: 0.30 !important;
+        opacity: var(--nn-float-idle-op, 0.30) !important;
         transform: translateX(-14px) !important;
       }
       #${FLOAT_BTN_ID}.nnwb-float-idle-right {
-        opacity: 0.30 !important;
+        opacity: var(--nn-float-idle-op, 0.30) !important;
         transform: translateX(14px) !important;
+      }
+      .nnwb-preset-preview {
+        padding: 8px 12px 10px;
+        background: var(--nn-input-bg);
+        border-top: 1px dashed var(--nn-border);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
       }
 
       @media (max-width: 767px) {
@@ -1133,7 +1208,7 @@
       btn.id = FLOAT_BTN_ID;
       btn.type = 'button';
       btn.title = '点击打开世界书管理（可拖动并自动贴边半隐身）';
-      btn.innerHTML = '📖';
+      btn.textContent = state.store.floatingIcon || '📖';
       applyFloatingPosition(btn);
       bindFloatingDrag(btn);
       DOC.body.appendChild(btn);
@@ -1251,8 +1326,15 @@
 
   function applyFloatingPosition(btn) {
     const pos = state.store.floatingPos;
+    const sz = Math.max(34, Math.min(60, Number(state.store.floatingSize || 44)));
+    const idleOp = Math.max(10, Math.min(85, Number(state.store.floatingIdleOpacity ?? 30))) / 100;
     const vh = WIN.innerHeight || DOC.documentElement.clientHeight || 640;
-    const topVal = pos.top != null ? Math.max(8, Math.min(vh - 52, pos.top)) : null;
+    const topVal = pos.top != null ? Math.max(8, Math.min(vh - sz - 8, pos.top)) : null;
+    btn.textContent = state.store.floatingIcon || '📖';
+    btn.style.width = `${sz}px`;
+    btn.style.height = `${sz}px`;
+    btn.style.fontSize = `${Math.round(sz * 0.42)}px`;
+    btn.style.setProperty('--nn-float-idle-op', idleOp.toFixed(2));
     btn.style.top = topVal != null ? `${topVal}px` : 'auto';
     btn.style.bottom = pos.bottom != null ? `${pos.bottom}px` : 'auto';
     btn.style.left = pos.left != null ? `${pos.left}px` : 'auto';
@@ -2760,6 +2842,145 @@
     }
   }
 
+  // ===== v3.1: 批量移入/移出文件夹、单本查重与空条体检、跨书找条目 =====
+  function batchMoveSelectedToFolder(targetFolderId) {
+    const uids = Array.from(state.batchSelectedUids);
+    if (uids.length === 0) {
+      notify('请先勾选至少一条世界书', 'warning');
+      return;
+    }
+    const bookData = getBookData(state.currentBook);
+    const uidSet = new Set(uids);
+
+    // 先从所有旧文件夹移出
+    bookData.folders.forEach((f) => {
+      if (Array.isArray(f.uids)) f.uids = f.uids.filter((id) => !uidSet.has(id));
+    });
+
+    if (!targetFolderId || targetFolderId === '__none__') {
+      saveStore();
+      notify(`已将 ${uids.length} 条移出文件夹`, 'info');
+      renderModalContent(true);
+      return;
+    }
+
+    const folder = bookData.folders.find((f) => f.id === targetFolderId);
+    if (!folder) return;
+    if (!Array.isArray(folder.uids)) folder.uids = [];
+    uids.forEach((id) => {
+      if (!folder.uids.includes(id)) folder.uids.push(id);
+    });
+    saveStore();
+    notify(`已将 ${uids.length} 条移入文件夹「${folder.name}」`, 'success');
+    renderModalContent(true);
+  }
+
+  function computeCurrentBookAudit() {
+    const empties = [];
+    const contentMap = new Map();
+    for (const e of state.entries) {
+      const norm = normalizeTextForCompare(e.content);
+      if (!norm) {
+        empties.push(e);
+      } else {
+        if (!contentMap.has(norm)) contentMap.set(norm, []);
+        contentMap.get(norm).push(e);
+      }
+    }
+    const dupGroups = Array.from(contentMap.values()).filter((grp) => grp.length > 1);
+    return { empties, dupGroups };
+  }
+
+  async function runCrossFindEntries() {
+    const q = state.crossFindQuery.trim().toLowerCase();
+    if (!q) {
+      notify('请先输入要找的关键词', 'warning');
+      return;
+    }
+    const pool = getActiveScanPool();
+    if (pool.length === 0) {
+      notify('当前扫描名单为空，请先在「扫描名单」选择范围', 'warning');
+      return;
+    }
+
+    state.crossFindLoading = true;
+    state.crossFindResults = null;
+    renderModalContent(false);
+
+    const results = [];
+    try {
+      for (let i = 0; i < pool.length; i++) {
+        const bName = pool[i];
+        if (i % 5 === 0 || i === pool.length - 1) {
+          state.crossFindProgress = `正在搜索 (${i + 1}/${pool.length})：${bName}`;
+          renderModalContent(true);
+        }
+        const entries = await WB.getEntries(bName);
+        for (const e of entries) {
+          const title = e.name || '';
+          const content = e.content || '';
+          const hitTitle = title.toLowerCase().includes(q);
+          const idx = content.toLowerCase().indexOf(q);
+          if (hitTitle || idx >= 0) {
+            let snippet = '';
+            if (idx >= 0) {
+              const s = Math.max(0, idx - 24);
+              const end = Math.min(content.length, idx + q.length + 46);
+              snippet = (s > 0 ? '…' : '') + content.slice(s, end).replace(/\s+/g, ' ') + (end < content.length ? '…' : '');
+            } else {
+              snippet = content.slice(0, 65).replace(/\s+/g, ' ') + (content.length > 65 ? '…' : '');
+            }
+            results.push({
+              book: bName,
+              uid: e.uid,
+              name: title || `(UID ${e.uid})`,
+              enabled: Boolean(e.enabled),
+              snippet,
+            });
+          }
+        }
+      }
+      state.crossFindResults = { scannedCount: pool.length, items: results };
+      notify(`搜完 ${pool.length} 本书，找到 ${results.length} 条匹配`, 'success');
+    } catch (err) {
+      notify(`搜索失败：${err.message}`, 'error');
+    } finally {
+      state.crossFindLoading = false;
+      state.crossFindProgress = '';
+      renderModalContent(false);
+    }
+  }
+
+  async function toggleCrossFoundEntry(bookName, entryUid) {
+    const item = state.crossFindResults?.items?.find((x) => x.book === bookName && x.uid === entryUid);
+    const nextEnabled = item ? !item.enabled : true;
+    try {
+      await WB.updateEntries(bookName, (list) =>
+        list.map((e) => (e.uid === entryUid ? { ...e, enabled: nextEnabled } : e))
+      );
+      if (item) item.enabled = nextEnabled;
+      notify(`已${nextEnabled ? '开启' : '关闭'}「${bookName}」中的该条目`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`切换失败：${err.message}`, 'error');
+    }
+  }
+
+  async function jumpToCrossFoundEntry(bookName, entryUid) {
+    await openBook(bookName);
+    const found = state.entries.find((e) => e.uid === entryUid);
+    if (found) {
+      state.selectedEntryUid = found.uid;
+      const dKey = `${bookName}:${found.uid}`;
+      const savedDraft = state.unsavedDrafts[dKey];
+      state.singleDraftName = savedDraft ? savedDraft.name : found.name || '';
+      state.singleDraftContent = savedDraft ? savedDraft.content : found.content || '';
+      state.bookTab = 'replace';
+      state.replaceSubTab = 'single';
+      renderModalContent(false);
+    }
+  }
+
   function createSnapshotPreset() {
     const bookData = getBookData(state.currentBook);
     const lockedSet = new Set(bookData.lockedUids);
@@ -2835,16 +3056,51 @@
     let changedCount = 0;
 
     try {
-      await WB.updateEntries(bookName, (list) =>
-        list.map((entry) => {
+      let finalList = [];
+      await WB.updateEntries(bookName, (list) => {
+        const nextList = list.map((entry) => {
           const rule = rules[entry.uid] || 'keep';
-          if (rule === 'keep') return entry;
-          if (rule === 'off' && lockedSet.has(entry.uid)) return entry;
+          if (rule === 'keep') return { ...entry };
+          if (rule === 'off' && lockedSet.has(entry.uid)) return { ...entry };
           const nextEnabled = rule === 'on';
           if (entry.enabled !== nextEnabled) changedCount++;
           return { ...entry, enabled: nextEnabled };
-        })
-      );
+        });
+
+        // 同步校正单选互斥文件夹（防止旧预设同时开启同组多条）
+        for (const f of bookData.folders || []) {
+          if (!f.exclusive || !Array.isArray(f.uids) || f.uids.length === 0) continue;
+          const uidSet = new Set(f.uids);
+          let keptOne = false;
+          for (const e of nextList) {
+            if (!uidSet.has(e.uid) || !e.enabled) continue;
+            if (!keptOne) {
+              keptOne = true;
+            } else {
+              e.enabled = false;
+              changedCount++;
+            }
+          }
+        }
+        finalList = nextList;
+        return nextList;
+      });
+
+      // 同步更新各文件夹总开关状态，避免出现“条目已开但文件夹开关还关着”的错位
+      const enabledMap = new Map(finalList.map((e) => [e.uid, Boolean(e.enabled)]));
+      let folderTouched = false;
+      for (const f of bookData.folders || []) {
+        const uids = Array.isArray(f.uids) ? f.uids.filter((id) => enabledMap.has(id)) : [];
+        if (uids.length === 0) continue;
+        const anyOn = uids.some((id) => enabledMap.get(id));
+        const nextMuted = !anyOn;
+        if (Boolean(f.muted) !== nextMuted) {
+          f.muted = nextMuted;
+          folderTouched = true;
+        }
+      }
+      if (folderTouched) saveStore();
+
       notify(`已应用「${preset.name}」，变更 ${changedCount} 条`, 'success');
       await refreshCurrentBook(true);
     } catch (err) {
@@ -3026,6 +3282,10 @@
       glassBlur: Number.isFinite(Number(parsed.glassBlur)) ? Math.max(4, Math.min(32, Number(parsed.glassBlur))) : state.store.glassBlur,
       buttons: { ...DEFAULT_STORE.buttons, ...(parsed.buttons || {}) },
       floatingPos: { ...DEFAULT_STORE.floatingPos, ...(parsed.floatingPos || {}) },
+      floatingIcon: typeof parsed.floatingIcon === 'string' && parsed.floatingIcon.trim() ? parsed.floatingIcon.trim().slice(0, 4) : state.store.floatingIcon,
+      floatingSize: Number.isFinite(Number(parsed.floatingSize)) ? Math.max(34, Math.min(60, Number(parsed.floatingSize))) : state.store.floatingSize,
+      floatingIdleOpacity: Number.isFinite(Number(parsed.floatingIdleOpacity)) ? Math.max(10, Math.min(85, Number(parsed.floatingIdleOpacity))) : state.store.floatingIdleOpacity,
+      entryViewMode: parsed.entryViewMode === 'flat' ? 'flat' : 'folder',
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
       scanConfig: {
         mode: ['whitelist', 'blacklist', 'all'].includes(parsed.scanConfig?.mode)
@@ -3452,14 +3712,21 @@
           : `<div class="nnwb-section"><div class="nnwb-section-list">
               ${presets
                 .map((p, idx) => {
-                  const vals = Object.values(p.rules || {});
+                  const rules = p.rules || {};
+                  const vals = Object.values(rules);
                   const onCount = vals.filter((v) => v === 'on').length;
                   const offCount = vals.filter((v) => v === 'off').length;
+                  const isExp = state.expandedPresetIds.has(p.id);
+                  const onEntries = isExp
+                    ? state.entries.filter((e) => rules[e.uid] === 'on')
+                    : [];
                   return `
                     <div class="nnwb-row-wrap">
                       <div class="nnwb-row">
-                        <div class="nnwb-row-main">
-                          <span class="nnwb-book-name" style="cursor:default;">${escapeHtml(p.name)}</span>
+                        <div class="nnwb-row-main" data-action="toggle-preset-preview" data-id="${escapeHtml(
+                          p.id
+                        )}" style="cursor:pointer;" title="点击展开查看开启的条目">
+                          <span class="nnwb-book-name">${isExp ? '▾' : '▸'} ${escapeHtml(p.name)}</span>
                           <span class="nnwb-badge nnwb-badge-green">开 ${onCount}</span>
                           <span class="nnwb-badge nnwb-badge-muted">关 ${offCount}</span>
                         </div>
@@ -3481,6 +3748,24 @@
                           )}">删</button>
                         </div>
                       </div>
+                      ${
+                        isExp
+                          ? `<div class="nnwb-preset-preview">
+                              ${
+                                onEntries.length === 0
+                                  ? `<span class="nnwb-muted">此预设未指定开启任何条目（仅关闭 ${offCount} 条）</span>`
+                                  : onEntries
+                                      .map(
+                                        (e) =>
+                                          `<span class="nnwb-badge nnwb-badge-green">✓ ${escapeHtml(
+                                            e.name || `(UID ${e.uid})`
+                                          )}</span>`
+                                      )
+                                      .join('')
+                              }
+                            </div>`
+                          : ''
+                      }
                     </div>
                   `;
                 })
@@ -3811,6 +4096,27 @@
             <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-danger" data-action="batch-delete" ${selCount === 0 ? 'disabled' : ''}>批量删除</button>
           </div>
           ${
+            (bookData.folders || []).length > 0
+              ? `<div class="nnwb-toolbar">
+                  <select class="nnwb-select" id="nnwb-batch-folder-sel" style="flex:1; padding:5px 8px; font-size:12px;">
+                    <option value="">选择要移入的文件夹...</option>
+                    ${bookData.folders
+                      .map(
+                        (f) =>
+                          `<option value="${escapeHtml(f.id)}" ${state.batchMoveFolderId === f.id ? 'selected' : ''}>📁 ${escapeHtml(
+                            f.name
+                          )}</option>`
+                      )
+                      .join('')}
+                    <option value="__none__" ${state.batchMoveFolderId === '__none__' ? 'selected' : ''}>📄 移出文件夹（回到未分组）</option>
+                  </select>
+                  <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="batch-move-folder" ${
+                    selCount === 0 || !state.batchMoveFolderId ? 'disabled' : ''
+                  }>移入</button>
+                </div>`
+              : ''
+          }
+          ${
             state.batchCopyOpen
               ? `<div style="display:flex; flex-direction:column; gap:6px; border-top:1px dashed var(--nn-border); padding-top:8px;">
                   <div class="nnwb-muted">选择要复制到的目标世界书（已选 <b>${bTargetCount}</b> 本）：</div>
@@ -3951,31 +4257,35 @@
 
         return `
           <div class="nnwb-section">
-            <div class="nnwb-row" style="padding:8px 12px;">
-              <div class="nnwb-row-main">
+            <div class="nnwb-folder-head">
+              <div class="nnwb-folder-top">
                 <div class="nnwb-switch ${!f.muted ? 'on' : ''}" data-action="toggle-folder-master" data-id="${escapeHtml(
                   f.id
                 )}" title="${f.muted ? '恢复文件夹内原有开关' : '关闭整组并记住原开关'}"></div>
-                <span class="nnwb-book-name" data-action="toggle-folder-collapse" data-id="${escapeHtml(
+                <span class="nnwb-folder-title" data-action="toggle-folder-collapse" data-id="${escapeHtml(
                   f.id
                 )}">${isCollapsed ? '▸' : '▾'} 📁 ${escapeHtml(f.name)}（${onCount}/${allMembers.length}）</span>
-                ${f.exclusive ? `<span class="nnwb-badge nnwb-badge-purple">单选</span>` : ''}
-                ${f.muted ? `<span class="nnwb-badge nnwb-badge-muted">已记住</span>` : ''}
-                <span class="nnwb-badge nnwb-badge-muted">~${folderTokens}t</span>
               </div>
-              <div class="nnwb-row-actions" style="width:auto;">
-                <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="folder-move-up" data-id="${escapeHtml(
-                  f.id
-                )}" ${fIdx === 0 ? 'disabled' : ''} title="文件夹上移">↑</button>
-                <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="folder-move-down" data-id="${escapeHtml(
-                  f.id
-                )}" ${fIdx === folders.length - 1 ? 'disabled' : ''} title="文件夹下移">↓</button>
-                <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="folder-export-text" data-id="${escapeHtml(
-                  f.id
-                )}" title="复制该文件夹纯文本">📄</button>
-                <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="folder-edit" data-id="${escapeHtml(
-                  f.id
-                )}">编辑</button>
+              <div class="nnwb-folder-bottom">
+                <div class="nnwb-folder-meta">
+                  ${f.exclusive ? `<span class="nnwb-badge nnwb-badge-purple">单选</span>` : ''}
+                  ${f.muted ? `<span class="nnwb-badge nnwb-badge-muted">已记住</span>` : ''}
+                  <span class="nnwb-badge nnwb-badge-muted">~${folderTokens}t</span>
+                </div>
+                <div style="display:flex; align-items:center; gap:4px;">
+                  <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="folder-move-up" data-id="${escapeHtml(
+                    f.id
+                  )}" ${fIdx === 0 ? 'disabled' : ''} title="文件夹上移">↑</button>
+                  <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="folder-move-down" data-id="${escapeHtml(
+                    f.id
+                  )}" ${fIdx === folders.length - 1 ? 'disabled' : ''} title="文件夹下移">↓</button>
+                  <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="folder-export-text" data-id="${escapeHtml(
+                    f.id
+                  )}" title="复制该文件夹纯文本">📄</button>
+                  <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="folder-edit" data-id="${escapeHtml(
+                    f.id
+                  )}">编辑</button>
+                </div>
               </div>
             </div>
             ${
@@ -4004,6 +4314,7 @@
         <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="new-entry-open">＋ 新建</button>
         <button type="button" class="nnwb-btn ${state.editingFolder ? 'nnwb-btn-primary' : ''}" data-action="folder-new">📁 文件夹</button>
         <button type="button" class="nnwb-btn ${state.batchSelectMode ? 'nnwb-btn-primary' : ''}" data-action="toggle-batch-mode">☑️ 批量</button>
+        <button type="button" class="nnwb-btn ${state.showBookAuditBar ? 'nnwb-btn-primary' : ''}" data-action="toggle-book-audit">🧹 体检</button>
         <button type="button" class="nnwb-btn ${state.showBookExportBar ? 'nnwb-btn-primary' : ''}" data-action="toggle-book-export">📄 导出</button>
         <button type="button" class="nnwb-btn" data-action="entry-refresh">刷新</button>
       </div>
@@ -4018,6 +4329,78 @@
                 </div>
               </div>
             </div>`
+          : ''
+      }
+      ${
+        state.showBookAuditBar
+          ? (() => {
+              const audit = computeCurrentBookAudit();
+              return `
+                <div class="nnwb-card">
+                  <div class="nnwb-toolbar" style="justify-content:space-between;">
+                    <strong>🧹 本书重复 / 空条目体检</strong>
+                    <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="toggle-book-audit">收起</button>
+                  </div>
+                  <div class="nnwb-muted">发现 <b>${audit.dupGroups.length}</b> 组完全重复条目，<b>${audit.empties.length}</b> 条空白条目。</div>
+                  ${
+                    audit.dupGroups.length === 0 && audit.empties.length === 0
+                      ? `<div class="nnwb-empty" style="padding:10px;">✨ 非常干净，没有重复或空白条目！</div>`
+                      : `
+                        ${audit.dupGroups
+                          .map(
+                            (grp, gIdx) => `
+                              <div class="nnwb-section">
+                                <div class="nnwb-section-head" style="cursor:default;"><span>🔁 重复组 #${gIdx + 1}（共 ${grp.length} 条正文相同）</span></div>
+                                <div class="nnwb-section-list">
+                                  ${grp
+                                    .map(
+                                      (item) => `
+                                        <div class="nnwb-row-wrap"><div class="nnwb-row">
+                                          <span class="nnwb-book-name" data-action="jump-edit" data-uid="${item.uid}">${escapeHtml(
+                                            item.name || `(UID ${item.uid})`
+                                          )}</span>
+                                          <div style="display:flex; gap:5px;">
+                                            <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-edit" data-uid="${item.uid}">看</button>
+                                            <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-danger" data-action="delete-entry" data-uid="${item.uid}">删</button>
+                                          </div>
+                                        </div></div>
+                                      `
+                                    )
+                                    .join('')}
+                                </div>
+                              </div>
+                            `
+                          )
+                          .join('')}
+                        ${
+                          audit.empties.length > 0
+                            ? `<div class="nnwb-section">
+                                <div class="nnwb-section-head" style="cursor:default;"><span>⬜ 空白正文条目（${audit.empties.length}）</span></div>
+                                <div class="nnwb-section-list">
+                                  ${audit.empties
+                                    .map(
+                                      (item) => `
+                                        <div class="nnwb-row-wrap"><div class="nnwb-row">
+                                          <span class="nnwb-book-name" data-action="jump-edit" data-uid="${item.uid}">${escapeHtml(
+                                            item.name || `(UID ${item.uid})`
+                                          )}</span>
+                                          <div style="display:flex; gap:5px;">
+                                            <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-edit" data-uid="${item.uid}">编辑</button>
+                                            <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-danger" data-action="delete-entry" data-uid="${item.uid}">删</button>
+                                          </div>
+                                        </div></div>
+                                      `
+                                    )
+                                    .join('')}
+                                </div>
+                              </div>`
+                            : ''
+                        }
+                      `
+                  }
+                </div>
+              `;
+            })()
           : ''
       }
       ${state.creatingEntry ? renderNewEntryCard() : ''}
@@ -4038,27 +4421,42 @@
                 }" data-action="entry-filter" data-val="${val}">${label}</button>`
             )
             .join('')}
+          ${
+            folders.length > 0
+              ? `<button type="button" class="nnwb-pill active" data-action="toggle-entry-view-mode" title="切换文件夹分组 / 普通平铺列表">${
+                  state.store.entryViewMode === 'flat' ? '📄 当前：平铺列表' : '📂 当前：文件夹视图'
+                }</button>`
+              : ''
+          }
         </div>
         <span class="nnwb-badge nnwb-badge-muted" title="估算 Token（已开启 / 全部）">已开 ~${stats.enabledTokens}t / 共 ~${stats.totalTokens}t</span>
       </div>
-      ${foldersHtml}
       ${
-        ungroupedFiltered.length === 0 && folders.length > 0 && !isFiltering
-          ? ''
-          : `<div class="nnwb-section">
-              ${
-                folders.length > 0
-                  ? `<div class="nnwb-section-head" style="cursor:default;"><span>📄 未分组条目（${ungroupedFiltered.length}）</span></div>`
-                  : ''
-              }
+        state.store.entryViewMode === 'flat' || folders.length === 0
+          ? `<div class="nnwb-section">
               <div class="nnwb-section-list">
                 ${
-                  ungroupedFiltered.length === 0
+                  filtered.length === 0
                     ? `<div class="nnwb-empty">没有符合条件的条目</div>`
-                    : ungroupedFiltered.map(renderEntryRow).join('')
+                    : filtered.map(renderEntryRow).join('')
                 }
               </div>
             </div>`
+          : `${foldersHtml}
+            ${
+              ungroupedFiltered.length === 0 && !isFiltering
+                ? ''
+                : `<div class="nnwb-section">
+                    <div class="nnwb-section-head" style="cursor:default;"><span>📄 未分组条目（${ungroupedFiltered.length}）</span></div>
+                    <div class="nnwb-section-list">
+                      ${
+                        ungroupedFiltered.length === 0
+                          ? `<div class="nnwb-empty">没有符合条件的条目</div>`
+                          : ungroupedFiltered.map(renderEntryRow).join('')
+                      }
+                    </div>
+                  </div>`
+            }`
       }
     `;
   }
@@ -4597,13 +4995,81 @@
       `;
     };
 
+    const renderCrossFindSub = () => {
+      const fr = state.crossFindResults;
+      return `
+        <div class="nnwb-card">
+          <div class="nnwb-muted">在当前范围（<b>${modeName} ${pool.length} 本</b>）里搜标题或正文关键词，忘了设定藏在哪本书也能一秒揪出来：</div>
+          <div class="nnwb-toolbar">
+            <input type="text" class="nnwb-input" id="nnwb-cross-find-input" placeholder="输入关键词（如人名、外貌、设定词）..." value="${escapeHtml(
+              state.crossFindQuery
+            )}" style="flex:1;" />
+            <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="cross-run-find" ${
+              state.crossFindLoading ? 'disabled' : ''
+            }>${state.crossFindLoading ? '搜索中...' : '🔎 搜索'}</button>
+          </div>
+          ${state.crossFindLoading ? `<div class="nnwb-muted">${escapeHtml(state.crossFindProgress)}</div>` : ''}
+        </div>
+        ${
+          fr
+            ? `<div class="nnwb-section">
+                <div class="nnwb-section-head" style="cursor:default;"><span>🔎 找到 ${fr.items.length} 条（已扫 ${fr.scannedCount} 本）</span></div>
+                <div class="nnwb-section-list">
+                  ${
+                    fr.items.length === 0
+                      ? `<div class="nnwb-empty" style="padding:12px;">没有搜到匹配的条目</div>`
+                      : fr.items
+                          .slice(0, 80)
+                          .map(
+                            (it) => `
+                              <div class="nnwb-row-wrap" style="padding:9px 12px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                                  <div style="min-width:0; flex:1;">
+                                    <div style="font-weight:600;">${escapeHtml(it.name)}</div>
+                                    <div class="nnwb-muted">📚 ${escapeHtml(it.book)}</div>
+                                  </div>
+                                  <div style="display:flex; gap:5px; align-items:center;">
+                                    <div class="nnwb-switch ${it.enabled ? 'on' : ''}" data-action="cross-find-toggle" data-book="${escapeHtml(
+                                      it.book
+                                    )}" data-uid="${it.uid}" title="直接开关此条目"></div>
+                                    <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="cross-find-jump" data-book="${escapeHtml(
+                                      it.book
+                                    )}" data-uid="${it.uid}">去编辑</button>
+                                  </div>
+                                </div>
+                                ${
+                                  it.snippet
+                                    ? `<div class="nnwb-muted" style="margin-top:4px; word-break:break-word;">${escapeHtml(it.snippet)}</div>`
+                                    : ''
+                                }
+                              </div>
+                            `
+                          )
+                          .join('')
+                  }
+                </div>
+              </div>`
+            : ''
+        }
+      `;
+    };
+
     return `
       <div class="nnwb-pills">
-        <button type="button" class="nnwb-pill ${tab === 'compare' ? 'active' : ''}" data-action="cross-tab" data-val="compare">🔄 参考书对比同步</button>
+        <button type="button" class="nnwb-pill ${tab === 'compare' ? 'active' : ''}" data-action="cross-tab" data-val="compare">🔄 参考书对比</button>
+        <button type="button" class="nnwb-pill ${tab === 'find' ? 'active' : ''}" data-action="cross-tab" data-val="find">🔎 跨书找条目</button>
         <button type="button" class="nnwb-pill ${tab === 'batch' ? 'active' : ''}" data-action="cross-tab" data-val="batch">✏️ 跨书批量替换</button>
         <button type="button" class="nnwb-pill ${tab === 'scope' ? 'active' : ''}" data-action="cross-tab" data-val="scope">📋 扫描名单 (${pool.length})</button>
       </div>
-      ${tab === 'compare' ? renderCompareSub() : tab === 'batch' ? renderCrossBatchSub() : renderScopeSub()}
+      ${
+        tab === 'compare'
+          ? renderCompareSub()
+          : tab === 'find'
+          ? renderCrossFindSub()
+          : tab === 'batch'
+          ? renderCrossBatchSub()
+          : renderScopeSub()
+      }
     `;
   }
 
@@ -4670,11 +5136,39 @@
                   <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="float-corner" data-corner="bl">左下</button>
                   <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="float-corner" data-corner="br">右下</button>
                 </div>
-                <div class="nnwb-toolbar">
+                <div class="nnwb-toolbar" style="margin-bottom:10px;">
                   <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="float-nudge" data-dir="up">↑ 上</button>
                   <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="float-nudge" data-dir="down">↓ 下</button>
                   <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="float-nudge" data-dir="left">← 左</button>
                   <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="float-nudge" data-dir="right">→ 右</button>
+                </div>
+                <div class="nnwb-muted" style="margin-bottom:6px;">悬浮球图标（点击速选或自定义 Emoji）：</div>
+                <div class="nnwb-toolbar" style="margin-bottom:8px;">
+                  ${['📖', '🌙', '🫧', '🦋', '🌸', '✨']
+                    .map(
+                      (ic) =>
+                        `<button type="button" class="nnwb-btn nnwb-btn-sm ${
+                          (state.store.floatingIcon || '📖') === ic ? 'nnwb-btn-primary' : ''
+                        }" data-action="float-icon" data-icon="${ic}">${ic}</button>`
+                    )
+                    .join('')}
+                  <input type="text" class="nnwb-input" id="nnwb-float-icon-input" value="${escapeHtml(
+                    state.store.floatingIcon || '📖'
+                  )}" placeholder="自定义" style="width:68px; padding:4px 8px; font-size:12px;" />
+                </div>
+                <div style="display:flex; flex-direction:column; gap:6px;">
+                  <div>
+                    <div class="nnwb-muted">悬浮球大小：<b id="nnwb-float-size-val">${state.store.floatingSize ?? 44}px</b></div>
+                    <input type="range" class="nnwb-range" id="nnwb-float-size" min="34" max="60" step="1" value="${
+                      state.store.floatingSize ?? 44
+                    }" />
+                  </div>
+                  <div>
+                    <div class="nnwb-muted">贴边闲置透明度：<b id="nnwb-float-idle-val">${state.store.floatingIdleOpacity ?? 30}%</b></div>
+                    <input type="range" class="nnwb-range" id="nnwb-float-idle-op" min="10" max="85" step="1" value="${
+                      state.store.floatingIdleOpacity ?? 30
+                    }" />
+                  </div>
                 </div>
               </div>`
             : ''
@@ -5039,6 +5533,31 @@
           const members = state.entries.filter((e) => (f.uids || []).includes(e.uid));
           exportReadableText(`${state.currentBook} - ${f.name}`, members, false);
         }
+      } else if (action === 'toggle-preset-preview') {
+        const pid = target.dataset.id;
+        if (state.expandedPresetIds.has(pid)) state.expandedPresetIds.delete(pid);
+        else state.expandedPresetIds.add(pid);
+        renderModalContent(true);
+      } else if (action === 'toggle-entry-view-mode') {
+        state.store.entryViewMode = state.store.entryViewMode === 'flat' ? 'folder' : 'flat';
+        saveStore();
+        renderModalContent(false);
+      } else if (action === 'toggle-book-audit') {
+        state.showBookAuditBar = !state.showBookAuditBar;
+        renderModalContent(true);
+      } else if (action === 'batch-move-folder') {
+        batchMoveSelectedToFolder(state.batchMoveFolderId);
+      } else if (action === 'cross-run-find') {
+        runCrossFindEntries();
+      } else if (action === 'cross-find-toggle') {
+        toggleCrossFoundEntry(target.dataset.book, Number(target.dataset.uid));
+      } else if (action === 'cross-find-jump') {
+        jumpToCrossFoundEntry(target.dataset.book, Number(target.dataset.uid));
+      } else if (action === 'float-icon') {
+        state.store.floatingIcon = target.dataset.icon || '📖';
+        saveStore();
+        updateFloatingButton();
+        renderModalContent(true);
       } else if (action === 'entry-filter') {
         state.entryFilter = target.dataset.val;
         renderModalContent(false);
@@ -5413,6 +5932,38 @@
       if (valEl) valEl.textContent = `${state.store.glassBlur}px`;
       applyGlassCustomStyle(root);
       saveStore();
+    });
+    root.querySelector('#nnwb-batch-folder-sel')?.addEventListener('change', (e) => {
+      state.batchMoveFolderId = e.target.value;
+      renderModalContent(true);
+    });
+    root.querySelector('#nnwb-cross-find-input')?.addEventListener('input', (e) => {
+      state.crossFindQuery = e.target.value;
+    });
+    root.querySelector('#nnwb-cross-find-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runCrossFindEntries();
+    });
+    root.querySelector('#nnwb-float-icon-input')?.addEventListener('input', (e) => {
+      const v = e.target.value.trim();
+      if (v) {
+        state.store.floatingIcon = v.slice(0, 4);
+        saveStore();
+        updateFloatingButton();
+      }
+    });
+    root.querySelector('#nnwb-float-size')?.addEventListener('input', (e) => {
+      state.store.floatingSize = Number(e.target.value);
+      const valEl = root.querySelector('#nnwb-float-size-val');
+      if (valEl) valEl.textContent = `${state.store.floatingSize}px`;
+      saveStore();
+      updateFloatingButton();
+    });
+    root.querySelector('#nnwb-float-idle-op')?.addEventListener('input', (e) => {
+      state.store.floatingIdleOpacity = Number(e.target.value);
+      const valEl = root.querySelector('#nnwb-float-idle-val');
+      if (valEl) valEl.textContent = `${state.store.floatingIdleOpacity}%`;
+      saveStore();
+      updateFloatingButton();
     });
     root.querySelector('#nnwb-import-file')?.addEventListener('change', (e) => {
       const f = e.target.files?.[0];
