@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.2.1';
+  const VERSION = '3.2.2';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
   const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
@@ -195,6 +195,13 @@
     entrySearch: '',
     entryFilter: 'all',
     expandedSettingsUids: new Set(),
+    expandedPreviewUids: new Set(),
+    inlinePreviewDrafts: {},
+    entriesScrollTop: 0,
+    singleFindOpen: false,
+    singleFindText: '',
+    singleReplaceText: '',
+    singleFindCase: false,
     // 跨书复制面板状态
     copyPanelUid: null,
     copyTargetSearch: '',
@@ -1778,6 +1785,10 @@
     state.copyTargetBooks.clear();
     state.batchPreview = null;
     state.expandedSettingsUids.clear();
+    state.expandedPreviewUids.clear();
+    state.inlinePreviewDrafts = {};
+    state.entriesScrollTop = 0;
+    state.singleFindOpen = false;
     state.loading = true;
     renderModalContent(false);
     try {
@@ -3524,6 +3535,76 @@
     }
   }
 
+  async function saveInlinePreviewEntry(uid) {
+    const bookName = state.currentBook;
+    if (!bookName) return;
+    const orig = state.entries.find((e) => e.uid === uid);
+    if (!orig) return;
+    const dKey = `${bookName}:${uid}`;
+    const nextContent =
+      dKey in state.inlinePreviewDrafts
+        ? state.inlinePreviewDrafts[dKey]
+        : state.unsavedDrafts[dKey]?.content ?? orig.content ?? '';
+    state.lastSavedSnapshots[dKey] = {
+      name: orig.name || '',
+      content: orig.content || '',
+    };
+    try {
+      await WB.updateEntries(bookName, (list) =>
+        list.map((e) => (e.uid === uid ? { ...e, content: nextContent } : e))
+      );
+      delete state.inlinePreviewDrafts[dKey];
+      delete state.unsavedDrafts[dKey];
+      if (state.selectedEntryUid === uid) {
+        state.singleDraftContent = nextContent;
+      }
+      state.entries = await WB.getEntries(bookName);
+      notify('已保存条目修改', 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+  function countSingleFindMatches(content, needle, caseSensitive) {
+    if (!needle) return 0;
+    const srcStr = String(content || '');
+    const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(esc, caseSensitive ? 'g' : 'gi');
+    const m = srcStr.match(re);
+    return m ? m.length : 0;
+  }
+
+  function runSingleEntryReplace() {
+    const needle = state.singleFindText;
+    if (!needle) {
+      notify('请先输入要查找的内容', 'warning');
+      return;
+    }
+    const currentText = String(state.singleDraftContent || '');
+    const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(esc, state.singleFindCase ? 'g' : 'gi');
+    const matches = currentText.match(re);
+    if (!matches || matches.length === 0) {
+      notify('当前条目未找到匹配内容', 'warning');
+      return;
+    }
+    const nextText = currentText.replace(re, () => state.singleReplaceText || '');
+    state.singleDraftContent = nextText;
+    if (state.currentBook && state.selectedEntryUid != null) {
+      const dKey = `${state.currentBook}:${state.selectedEntryUid}`;
+      state.unsavedDrafts[dKey] = {
+        name: state.singleDraftName,
+        content: state.singleDraftContent,
+      };
+      if (state.expandedPreviewUids.has(state.selectedEntryUid)) {
+        state.inlinePreviewDrafts[dKey] = state.singleDraftContent;
+      }
+    }
+    notify(`已在本条替换 ${matches.length} 处，记得点「保存覆盖」生效`, 'success');
+    renderModalContent(true);
+  }
+
   async function saveSingleEntry() {
     const bookName = state.currentBook;
     const targetUid = state.selectedEntryUid;
@@ -3862,7 +3943,16 @@
         : renderBookView();
 
     bindDynamicInputEvents(root);
-    bodyEl.scrollTop = preserveScroll ? savedScroll : 0;
+    if (preserveScroll) {
+      bodyEl.scrollTop = savedScroll;
+      if (state.view === 'book' && state.bookTab === 'entries') {
+        state.entriesScrollTop = savedScroll;
+      }
+    } else if (state.view === 'book' && state.bookTab === 'entries') {
+      bodyEl.scrollTop = state.entriesScrollTop || 0;
+    } else {
+      bodyEl.scrollTop = 0;
+    }
     if (preserveScroll && savedInnerScrolls.length > 0) {
       const nextInners = root.querySelectorAll('.nnwb-copy-targets');
       nextInners.forEach((el, idx) => {
@@ -4437,6 +4527,38 @@
     `;
   }
 
+  function renderEntryInlinePreview(e) {
+    const dKey = `${state.currentBook}:${e.uid}`;
+    const curText =
+      dKey in state.inlinePreviewDrafts
+        ? state.inlinePreviewDrafts[dKey]
+        : state.unsavedDrafts[dKey]?.content ?? e.content ?? '';
+    const isDirty = curText !== (e.content || '');
+    return `
+      <div class="nnwb-inline-drawer" style="display:flex; flex-direction:column; gap:8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span class="nnwb-muted" data-preview-info="${e.uid}">📝 快速预览与修改 · 约 ${curText.length} 字 / ~${estimateTokens(
+      curText
+    )} tokens${isDirty ? ' · 未保存' : ''}</span>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="inline-preview-save" data-uid="${
+              e.uid
+            }">💾 保存</button>
+            <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-edit" data-uid="${
+              e.uid
+            }">✏️ 精修</button>
+            <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="toggle-entry-preview" data-uid="${
+              e.uid
+            }">收起</button>
+          </div>
+        </div>
+        <textarea class="nnwb-textarea nnwb-inline-preview-ta" data-uid="${
+          e.uid
+        }" style="min-height:130px; font-size:12.5px;" placeholder="编辑条目正文...">${escapeHtml(curText)}</textarea>
+      </div>
+    `;
+  }
+
   function renderEntryInlineSettings(entry) {
     const stratType = getEntryStrategyType(entry);
     const posVal = getPositionSelectValue(entry);
@@ -4845,6 +4967,7 @@
       const light = getEntryLightInfo(e);
       const isLocked = lockedSet.has(e.uid);
       const isSettingsOpen = state.expandedSettingsUids.has(e.uid);
+      const isPreviewOpen = state.expandedPreviewUids.has(e.uid);
       const isCopyOpen = state.copyPanelUid === e.uid;
       const tokens = estimateTokens(e.content || '');
       const isChecked = state.batchSelectedUids.has(e.uid);
@@ -4876,9 +4999,9 @@
               <div class="nnwb-switch ${e.enabled ? 'on' : ''}" data-action="toggle-entry" data-uid="${
         e.uid
       }"></div>
-              <span class="nnwb-book-name" data-action="jump-edit" data-uid="${e.uid}">${escapeHtml(
-        e.name || `(UID ${e.uid})`
-      )}</span>
+              <span class="nnwb-book-name" data-action="toggle-entry-preview" data-uid="${e.uid}" title="点击展开预览与快速修改">${
+        isPreviewOpen ? '▾ ' : ''
+      }${escapeHtml(e.name || `(UID ${e.uid})`)}</span>
               <span class="nnwb-badge nnwb-badge-clickable ${light.cls}" data-action="cycle-strategy" data-uid="${
         e.uid
       }">${light.icon} ${light.label}</span>
@@ -4913,12 +5036,13 @@
               }" data-action="toggle-copy-panel" data-uid="${e.uid}">复制</button>
               <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-edit" data-uid="${
                 e.uid
-              }">编辑</button>
+              }" title="跳转到编辑与快替页精修">精修</button>
               <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-danger" data-action="delete-entry" data-uid="${
                 e.uid
               }">删</button>
             </div>
           </div>
+          ${isPreviewOpen ? renderEntryInlinePreview(e) : ''}
           ${isSettingsOpen ? renderEntryInlineSettings(e) : ''}
           ${isCopyOpen ? renderEntryCopyPanel(e) : ''}
         </div>
@@ -5179,6 +5303,43 @@
             .join('')}
         </select>
         <input type="text" class="nnwb-input" id="nnwb-single-name" value="${escapeHtml(state.singleDraftName)}" placeholder="条目标题" />
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span class="nnwb-muted">正文快捷编辑</span>
+          <button type="button" class="nnwb-btn nnwb-btn-sm ${
+            state.singleFindOpen ? 'nnwb-btn-primary' : ''
+          }" data-action="toggle-single-find">🔎 仅本条替换</button>
+        </div>
+        ${
+          state.singleFindOpen
+            ? `<div class="nnwb-inline-drawer" style="display:flex; flex-direction:column; gap:6px; margin-top:0;">
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <input type="text" class="nnwb-input" id="nnwb-single-find" placeholder="查找本条内容..." value="${escapeHtml(
+                    state.singleFindText
+                  )}" style="flex:1; min-width:120px;" />
+                  <input type="text" class="nnwb-input" id="nnwb-single-replace" placeholder="替换为（留空即删除）..." value="${escapeHtml(
+                    state.singleReplaceText
+                  )}" style="flex:1; min-width:120px;" />
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <label class="nnwb-muted" style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                    <input type="checkbox" id="nnwb-single-find-case" ${state.singleFindCase ? 'checked' : ''} /> 区分大小写
+                  </label>
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <span class="nnwb-muted" id="nnwb-single-find-count">${
+                      state.singleFindText
+                        ? `匹配 ${countSingleFindMatches(
+                            state.singleDraftContent,
+                            state.singleFindText,
+                            state.singleFindCase
+                          )} 处`
+                        : '输入查找词'
+                    }</span>
+                    <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="single-replace-run">⚡ 替换本条</button>
+                  </div>
+                </div>
+              </div>`
+            : ''
+        }
         ${renderSnippetBar('nnwb-single-textarea')}
         <textarea class="nnwb-textarea" id="nnwb-single-textarea" placeholder="编辑或粘贴新的世界书正文...">${escapeHtml(
           state.singleDraftContent
@@ -5978,6 +6139,9 @@
       } else if (action === 'open-book') {
         openBook(target.dataset.book);
       } else if (action === 'book-tab') {
+        if (state.view === 'book' && state.bookTab === 'entries') {
+          state.entriesScrollTop = root.querySelector('#nnwb-body')?.scrollTop || 0;
+        }
         state.bookTab = target.dataset.tab;
         state.editingPreset = null;
         state.copyPanelUid = null;
@@ -6396,15 +6560,32 @@
         moveEntry(Number(target.dataset.uid), -1);
       } else if (action === 'move-entry-down') {
         moveEntry(Number(target.dataset.uid), 1);
+      } else if (action === 'toggle-entry-preview') {
+        const id = Number(target.dataset.uid);
+        if (state.expandedPreviewUids.has(id)) state.expandedPreviewUids.delete(id);
+        else state.expandedPreviewUids.add(id);
+        renderModalContent(true);
+      } else if (action === 'inline-preview-save') {
+        saveInlinePreviewEntry(Number(target.dataset.uid));
+      } else if (action === 'toggle-single-find') {
+        state.singleFindOpen = !state.singleFindOpen;
+        renderModalContent(true);
+      } else if (action === 'single-replace-run') {
+        runSingleEntryReplace();
       } else if (action === 'jump-edit') {
+        if (state.view === 'book' && state.bookTab === 'entries') {
+          state.entriesScrollTop = root.querySelector('#nnwb-body')?.scrollTop || 0;
+        }
         const id = Number(target.dataset.uid);
         const found = state.entries.find((item) => item.uid === id);
         if (found) {
           state.selectedEntryUid = found.uid;
           const dKey = `${state.currentBook}:${found.uid}`;
+          const inlineDraft = dKey in state.inlinePreviewDrafts ? state.inlinePreviewDrafts[dKey] : null;
           const savedDraft = state.unsavedDrafts[dKey];
           state.singleDraftName = savedDraft ? savedDraft.name : found.name || '';
-          state.singleDraftContent = savedDraft ? savedDraft.content : found.content || '';
+          state.singleDraftContent =
+            inlineDraft !== null ? inlineDraft : savedDraft ? savedDraft.content : found.content || '';
           state.bookTab = 'replace';
           state.replaceSubTab = 'single';
           renderModalContent(false);
@@ -6627,6 +6808,47 @@
       if (infoEl) {
         infoEl.textContent = `约 ${e.target.value.length} 字 / ~${estimateTokens(e.target.value)} tokens`;
       }
+    });
+    root.querySelectorAll('.nnwb-inline-preview-ta').forEach((ta) => {
+      ta.addEventListener('input', (e) => {
+        const uid = Number(ta.dataset.uid);
+        const val = e.target.value;
+        const dKey = `${state.currentBook}:${uid}`;
+        state.inlinePreviewDrafts[dKey] = val;
+        const orig = state.entries.find((item) => item.uid === uid);
+        if (orig) {
+          state.unsavedDrafts[dKey] = {
+            name: state.unsavedDrafts[dKey]?.name ?? orig.name ?? '',
+            content: val,
+          };
+        }
+        const infoEl = root.querySelector(`[data-preview-info="${uid}"]`);
+        if (infoEl) {
+          const dirty = orig && val !== (orig.content || '');
+          infoEl.textContent = `📝 快速预览与修改 · 约 ${val.length} 字 / ~${estimateTokens(val)} tokens${
+            dirty ? ' · 未保存' : ''
+          }`;
+        }
+      });
+    });
+    const updateSingleFindCount = () => {
+      const cntEl = root.querySelector('#nnwb-single-find-count');
+      if (cntEl) {
+        cntEl.textContent = state.singleFindText
+          ? `匹配 ${countSingleFindMatches(state.singleDraftContent, state.singleFindText, state.singleFindCase)} 处`
+          : '输入查找词';
+      }
+    };
+    root.querySelector('#nnwb-single-find')?.addEventListener('input', (e) => {
+      state.singleFindText = e.target.value;
+      updateSingleFindCount();
+    });
+    root.querySelector('#nnwb-single-replace')?.addEventListener('input', (e) => {
+      state.singleReplaceText = e.target.value;
+    });
+    root.querySelector('#nnwb-single-find-case')?.addEventListener('change', (e) => {
+      state.singleFindCase = e.target.checked;
+      updateSingleFindCount();
     });
     root.querySelector('#nnwb-batch-find')?.addEventListener('input', (e) => {
       state.batchFind = e.target.value;
