@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.2.0';
+  const VERSION = '3.2.1';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
   const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
@@ -67,6 +67,8 @@
     floatingSize: 44,
     floatingIdleOpacity: 30,
     entryViewMode: 'folder',
+    presetUnknownRule: 'off',
+    presetMaskMode: 'none',
     favorites: [],
     scanConfig: {
       mode: 'whitelist',
@@ -119,6 +121,10 @@
         floatingSize: Number.isFinite(Number(parsed.floatingSize)) ? Math.max(34, Math.min(60, Number(parsed.floatingSize))) : DEFAULT_STORE.floatingSize,
         floatingIdleOpacity: Number.isFinite(Number(parsed.floatingIdleOpacity)) ? Math.max(10, Math.min(85, Number(parsed.floatingIdleOpacity))) : DEFAULT_STORE.floatingIdleOpacity,
         entryViewMode: parsed.entryViewMode === 'flat' ? 'flat' : 'folder',
+        presetUnknownRule: parsed.presetUnknownRule === 'keep' ? 'keep' : 'off',
+        presetMaskMode: ['none', 'blur', 'first', 'hidden'].includes(parsed.presetMaskMode)
+          ? parsed.presetMaskMode
+          : 'none',
         favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
         scanConfig: {
           mode: ['whitelist', 'blacklist', 'all'].includes(parsed.scanConfig?.mode)
@@ -178,8 +184,10 @@
     allNames: [],
     globalSet: new Set(),
     currentCharList: [],
+    currentChatBooks: [],
     currentUserBooks: [],
     personaBooks: [],
+    revealedPresetIds: new Set(),
     showLastChatEntries: false,
     currentBook: null,
     bookTab: 'presets',
@@ -361,17 +369,24 @@
       .map(([name, ownersSet]) => ({ name, owners: Array.from(ownersSet) }))
       .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
 
-    // 解析当前激活的 {{user}} 人设世界书 + 绑定到当前角色卡的 {{user}} 人设世界书
+    // 解析当前激活的 {{user}} 人设世界书 + 对话绑定人设 + 角色卡绑定人设 + 当前聊天世界书
     const curUserMap = new Map();
+    const curChatBookSet = new Set();
     try {
       const ctx = getSTContext();
       const powerUser = ctx?.powerUserSettings || WIN.power_user || null;
       const personaDescs = powerUser?.persona_descriptions || {};
       const personaNames = powerUser?.personas || {};
-      const activeAvatar = ctx?.userAvatar || WIN.user_avatar || '';
+      const chatMeta = ctx?.chatMetadata || ctx?.chat_metadata || WIN.chat_metadata || {};
       const curCharObj = ctx?.characters?.[ctx?.characterId] || null;
       const curCharAvatar = curCharObj?.avatar || '';
       const curCharName = ctx?.name2 || curCharObj?.name || '';
+
+      // 1) 酒馆原生「当前聊天单独绑定」的世界书
+      const chatLore = chatMeta?.world_info;
+      if (typeof chatLore === 'string' && chatLore && allSet.has(chatLore) && !state.currentCharList.includes(chatLore)) {
+        curChatBookSet.add(chatLore);
+      }
 
       const addCurUserBook = (bookName, label) => {
         if (!bookName || !allSet.has(bookName)) return;
@@ -379,18 +394,51 @@
         curUserMap.get(bookName).add(label);
       };
 
-      if (activeAvatar && personaDescs[activeAvatar]?.lorebook) {
+      // 2) 对话绑定人设（chatMetadata.persona）
+      const chatPersona = typeof chatMeta?.persona === 'string' ? chatMeta.persona : '';
+      if (chatPersona && personaDescs[chatPersona]?.lorebook) {
+        const pName = personaNames[chatPersona] || chatPersona.replace(/\.[^.]+$/, '');
+        addCurUserBook(personaDescs[chatPersona].lorebook, `对话绑定人设:${pName}`);
+      }
+
+      // 3) 当前激活人设（依次尝试 ctx.userAvatar / window.user_avatar / DOM 选中头像 / name1 反查 / 默认人设）
+      let activeAvatar = ctx?.userAvatar || WIN.user_avatar || '';
+      if (!activeAvatar) {
+        try {
+          const selEl = DOC.querySelector('#user_avatar_block .avatar-container.selected');
+          activeAvatar = selEl?.getAttribute('data-avatar-id') || selEl?.dataset?.avatarId || '';
+          if (!activeAvatar) {
+            const imgSrc = selEl?.querySelector('img')?.getAttribute('src') || '';
+            const m = imgSrc.match(/([^/?#]+\.(?:png|jpe?g|webp|gif))$/i);
+            if (m) activeAvatar = decodeURIComponent(m[1]);
+          }
+        } catch {
+          // ignore DOM lookup error
+        }
+      }
+      if (!activeAvatar && ctx?.name1) {
+        const matchedKeys = Object.entries(personaNames)
+          .filter(([, nm]) => nm === ctx.name1)
+          .map(([k]) => k);
+        activeAvatar = matchedKeys.find((k) => personaDescs[k]?.lorebook) || matchedKeys[0] || '';
+      }
+      if (!activeAvatar && !chatPersona && powerUser?.default_persona) {
+        activeAvatar = powerUser.default_persona;
+      }
+      if (activeAvatar && activeAvatar !== chatPersona && personaDescs[activeAvatar]?.lorebook) {
         const pName = personaNames[activeAvatar] || activeAvatar.replace(/\.[^.]+$/, '');
         addCurUserBook(personaDescs[activeAvatar].lorebook, `当前人设:${pName}`);
       }
 
+      // 4) 绑定到当前角色卡或当前群组的人设
       for (const [key, desc] of Object.entries(personaDescs)) {
         if (!desc?.lorebook || !Array.isArray(desc.connections)) continue;
         const matchedChar = desc.connections.some(
           (c) =>
             c &&
-            c.type === 'character' &&
-            ((curCharAvatar && c.id === curCharAvatar) || (curCharName && c.id === curCharName))
+            ((c.type === 'character' &&
+              ((curCharAvatar && c.id === curCharAvatar) || (curCharName && c.id === curCharName))) ||
+              (c.type === 'group' && ctx?.groupId && c.id === ctx.groupId))
         );
         if (matchedChar) {
           const pName = personaNames[key] || key.replace(/\.[^.]+$/, '');
@@ -401,6 +449,7 @@
       console.warn('[NNWB] 读取当前角色对应 user 世界书失败:', err);
     }
 
+    state.currentChatBooks = Array.from(curChatBookSet);
     state.currentUserBooks = Array.from(curUserMap.entries()).map(([name, tagsSet]) => ({
       name,
       owners: Array.from(tagsSet),
@@ -634,9 +683,15 @@
         ...WB.getCurrentCharBooks(),
         ...WB.getGlobalNames(),
       ]);
-      // 加入当前激活 user 人设世界书
+      // 加入当前对话绑定 / 激活的 user 人设世界书与当前聊天绑定世界书
       const ctx = getSTContext();
       const powerUser = ctx?.powerUserSettings || WIN.power_user || null;
+      const chatMeta = ctx?.chatMetadata || ctx?.chat_metadata || WIN.chat_metadata || {};
+      if (chatMeta?.world_info) activeBooks.add(chatMeta.world_info);
+      const chatPersonaBook = chatMeta?.persona
+        ? powerUser?.persona_descriptions?.[chatMeta.persona]?.lorebook
+        : '';
+      if (chatPersonaBook) activeBooks.add(chatPersonaBook);
       const activeAvatar = ctx?.userAvatar || WIN.user_avatar || '';
       const userBook = powerUser?.persona_descriptions?.[activeAvatar]?.lorebook;
       if (userBook) activeBooks.add(userBook);
@@ -1102,6 +1157,31 @@
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+      }
+      .nnwb-mask-blur {
+        display: inline-block;
+        filter: blur(5px);
+        -webkit-filter: blur(5px);
+        user-select: none;
+        -webkit-user-select: none;
+        transition: filter 0.15s ease;
+      }
+      .nnwb-eye-btn {
+        border: none;
+        background: transparent;
+        color: var(--nn-text-muted);
+        cursor: pointer;
+        padding: 2px 4px;
+        font-size: 13px;
+        line-height: 1;
+        border-radius: 6px;
+        flex-shrink: 0;
+        opacity: 0.78;
+        transition: opacity 0.15s ease, background 0.15s ease;
+      }
+      .nnwb-eye-btn:hover {
+        opacity: 1;
+        background: var(--nn-bg-hover);
       }
       .nnwb-row-actions {
         display: flex;
@@ -1684,6 +1764,7 @@
       }
     }
     state.isOpen = false;
+    state.revealedPresetIds.clear();
     const root = DOC.getElementById(ROOT_ID);
     if (root) root.remove();
   }
@@ -3386,13 +3467,14 @@
 
     const lockedSet = new Set(bookData.lockedUids);
     const rules = preset.rules || {};
+    const defaultUnknown = state.store.presetUnknownRule === 'keep' ? 'keep' : 'off';
     let changedCount = 0;
 
     try {
       let finalList = [];
       await WB.updateEntries(bookName, (list) => {
         const nextList = list.map((entry) => {
-          const rule = rules[entry.uid] || 'keep';
+          const rule = rules[entry.uid] || defaultUnknown;
           if (rule === 'keep') return { ...entry };
           if (rule === 'off' && lockedSet.has(entry.uid)) return { ...entry };
           const nextEnabled = rule === 'on';
@@ -3620,6 +3702,10 @@
       floatingSize: Number.isFinite(Number(parsed.floatingSize)) ? Math.max(34, Math.min(60, Number(parsed.floatingSize))) : state.store.floatingSize,
       floatingIdleOpacity: Number.isFinite(Number(parsed.floatingIdleOpacity)) ? Math.max(10, Math.min(85, Number(parsed.floatingIdleOpacity))) : state.store.floatingIdleOpacity,
       entryViewMode: parsed.entryViewMode === 'flat' ? 'flat' : 'folder',
+      presetUnknownRule: parsed.presetUnknownRule === 'keep' ? 'keep' : 'off',
+      presetMaskMode: ['none', 'blur', 'first', 'hidden'].includes(parsed.presetMaskMode)
+        ? parsed.presetMaskMode
+        : state.store.presetMaskMode,
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
       scanConfig: {
         mode: ['whitelist', 'blacklist', 'all'].includes(parsed.scanConfig?.mode)
@@ -3925,14 +4011,20 @@
       ${renderCollapsibleSection(
         'currentChar',
         '⭐ 当前角色与 {{user}} 绑定',
-        state.currentCharList.length + state.currentUserBooks.length,
-        state.currentCharList.length === 0 && state.currentUserBooks.length === 0
+        state.currentCharList.length + state.currentChatBooks.length + state.currentUserBooks.length,
+        state.currentCharList.length === 0 && state.currentChatBooks.length === 0 && state.currentUserBooks.length === 0
           ? `<div class="nnwb-empty">当前角色及 {{user}} 人设未绑定世界书</div>`
           : `
               ${
                 state.currentCharList.length > 0
                   ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">🎭 角色卡绑定世界书</div>
                      ${state.currentCharList.map((n) => renderRow(n, false)).join('')}`
+                  : ''
+              }
+              ${
+                state.currentChatBooks.length > 0
+                  ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">💬 当前聊天绑定世界书</div>
+                     ${state.currentChatBooks.map((n) => renderRow(n, false)).join('')}`
                   : ''
               }
               ${
@@ -4002,9 +4094,47 @@
     return renderReplaceTab();
   }
 
+  function isPresetCurrentlyMasked(preset) {
+    const mode = state.store.presetMaskMode || 'none';
+    if (mode !== 'none') {
+      return !state.revealedPresetIds.has(preset.id);
+    }
+    return Boolean(preset.masked);
+  }
+
+  function renderMaskedPresetName(preset, idx) {
+    const rawName = String(preset?.name || '未命名预设');
+    const mode = state.store.presetMaskMode || 'none';
+    const masked = isPresetCurrentlyMasked(preset);
+    if (!masked) return escapeHtml(rawName);
+    const effMode = mode !== 'none' ? mode : 'blur';
+    if (effMode === 'blur') {
+      return `<span class="nnwb-mask-blur">${escapeHtml(rawName)}</span>`;
+    }
+    if (effMode === 'first') {
+      const chars = Array.from(rawName.trim());
+      if (chars.length <= 1) return escapeHtml('•••');
+      const stars = '*'.repeat(Math.min(5, Math.max(2, chars.length - 1)));
+      return `${escapeHtml(chars[0])}${stars}`;
+    }
+    return idx >= 0 ? `🔒 隐私预设 #${idx + 1}` : '🔒 ••••••';
+  }
+
+  function renderBindLabelHtml(bind, presets) {
+    if (!bind) return '';
+    if (bind.presetId) {
+      const pIdx = presets.findIndex((p) => p.id === bind.presetId);
+      if (pIdx >= 0) {
+        return `预设：${renderMaskedPresetName(presets[pIdx], pIdx)}`;
+      }
+    }
+    return escapeHtml(bind.label || '已保存');
+  }
+
   function renderPresetsTab() {
     const bookData = getBookData(state.currentBook);
     const lockedSet = new Set(bookData.lockedUids);
+    const defaultUnknown = state.store.presetUnknownRule === 'keep' ? 'keep' : 'off';
 
     if (state.editingPreset) {
       const draft = state.editingPreset;
@@ -4040,7 +4170,7 @@
                 ? `<div class="nnwb-empty">没有匹配的条目</div>`
                 : filteredEntries
                     .map((e) => {
-                      const rule = draft.rules[e.uid] || 'keep';
+                      const rule = draft.rules[e.uid] || defaultUnknown;
                       const isLocked = lockedSet.has(e.uid);
                       return `
                         <div class="nnwb-row-wrap">
@@ -4086,6 +4216,9 @@
       <div class="nnwb-toolbar">
         <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="preset-snapshot">📸 按当前开关新建</button>
         <button type="button" class="nnwb-btn" data-action="preset-new">＋ 空白预设</button>
+        <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="toggle-preset-unknown-rule" title="新增条目未记录在旧预设里时，切换预设的默认处理方式（加🔒锁定的不受影响）">新条目默认：${
+          defaultUnknown === 'off' ? '关' : '不管'
+        }</button>
       </div>
 
       ${
@@ -4109,7 +4242,7 @@
               ${
                 curChatBind
                   ? `<div class="nnwb-row" style="padding:4px 0;">
-                      <span class="nnwb-muted">💬 本聊天已绑：<b>${escapeHtml(curChatBind.label || '已保存')}</b></span>
+                      <span class="nnwb-muted">💬 本聊天已绑：<b>${renderBindLabelHtml(curChatBind, presets)}</b></span>
                       <div style="display:flex; gap:5px;">
                         <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="restore-chat-bind">⚡ 恢复</button>
                         <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="unbind-chat">解绑</button>
@@ -4120,8 +4253,9 @@
               ${
                 curCharBind
                   ? `<div class="nnwb-row" style="padding:4px 0;">
-                      <span class="nnwb-muted">🎭 角色「${escapeHtml(chatInfo.charName)}」已绑：<b>${escapeHtml(
-                        curCharBind.label || '已保存'
+                      <span class="nnwb-muted">🎭 角色「${escapeHtml(chatInfo.charName)}」已绑：<b>${renderBindLabelHtml(
+                        curCharBind,
+                        presets
                       )}</b></span>
                       <div style="display:flex; gap:5px;">
                         <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="restore-char-bind">⚡ 恢复</button>
@@ -4181,7 +4315,7 @@
                   const missingEntries = [];
                   const extraEntries = [];
                   for (const e of state.entries) {
-                    const r = rules[e.uid] || 'keep';
+                    const r = rules[e.uid] || defaultUnknown;
                     if (r === 'on') {
                       if (e.enabled) alignedEntries.push(e);
                       else missingEntries.push(e);
@@ -4189,14 +4323,27 @@
                       if (e.enabled && !lockedSet.has(e.uid)) extraEntries.push(e);
                     }
                   }
-                  const isExactMatch = missingEntries.length === 0 && extraEntries.length === 0 && onCount + offCount > 0;
+                  const isExactMatch = missingEntries.length === 0 && extraEntries.length === 0 && (onCount + offCount > 0 || defaultUnknown === 'off');
+                  const isMasked = isPresetCurrentlyMasked(p);
+                  const globalMaskOn = (state.store.presetMaskMode || 'none') !== 'none';
                   return `
                     <div class="nnwb-row-wrap">
                       <div class="nnwb-row">
                         <div class="nnwb-row-main" data-action="toggle-preset-preview" data-id="${escapeHtml(
                           p.id
                         )}" style="cursor:pointer;" title="点击展开对比当前开启条目">
-                          <span class="nnwb-book-name">${isExp ? '▾' : '▸'} ${escapeHtml(p.name)}</span>
+                          <span class="nnwb-book-name">${isExp ? '▾' : '▸'} ${renderMaskedPresetName(p, idx)}</span>
+                          <button type="button" class="nnwb-eye-btn" data-action="toggle-preset-eye" data-id="${escapeHtml(
+                            p.id
+                          )}" title="${
+                            globalMaskOn
+                              ? isMasked
+                                ? '点击临时查看真实名称'
+                                : '点击重新遮罩'
+                              : isMasked
+                                ? '点击取消单独遮罩'
+                                : '点击单独打码此预设'
+                          }">${isMasked ? '👁️' : globalMaskOn ? '🙈' : '👁️'}</button>
                           <span class="nnwb-badge nnwb-badge-green">开 ${onCount}</span>
                           ${
                             isExactMatch
@@ -5715,6 +5862,26 @@
       </div>
 
       <div class="nnwb-card">
+        <strong>🙈 预设名称隐私遮罩</strong>
+        <div class="nnwb-muted">在外面打开怕社死时开启～开启后全部预设名自动遮罩，点预设名旁的小眼睛可临时偷看，关闭面板后自动重新遮罩；正常模式下点小眼睛也可单独给某条预设打码。</div>
+        <div class="nnwb-pills">
+          ${[
+            ['none', '👁️ 正常显示'],
+            ['blur', '🫧 马赛克模糊'],
+            ['first', '🔤 只显首字'],
+            ['hidden', '🔒 完全隐藏'],
+          ]
+            .map(
+              ([val, label]) =>
+                `<button type="button" class="nnwb-pill ${
+                  (state.store.presetMaskMode || 'none') === val ? 'active' : ''
+                }" data-action="set-preset-mask" data-val="${val}">${label}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="nnwb-card">
         <strong>预设与设置备份</strong>
         <div class="nnwb-muted">手机端独立浏览器若拦截文件下载，直接用「复制备份文本」存进备忘录最稳妥。</div>
         <div class="nnwb-toolbar">
@@ -6094,6 +6261,30 @@
         if (state.expandedPresetIds.has(pid)) state.expandedPresetIds.delete(pid);
         else state.expandedPresetIds.add(pid);
         renderModalContent(true);
+      } else if (action === 'toggle-preset-unknown-rule') {
+        state.store.presetUnknownRule = state.store.presetUnknownRule === 'keep' ? 'off' : 'keep';
+        saveStore();
+        notify(
+          state.store.presetUnknownRule === 'off'
+            ? '未记录的新条目切预设时将默认关闭（锁定条目不受影响）'
+            : '未记录的新条目切预设时将保持原状态（不管）',
+          'info'
+        );
+        renderModalContent(true);
+      } else if (action === 'toggle-preset-eye') {
+        const pid = target.dataset.id;
+        if ((state.store.presetMaskMode || 'none') !== 'none') {
+          if (state.revealedPresetIds.has(pid)) state.revealedPresetIds.delete(pid);
+          else state.revealedPresetIds.add(pid);
+        } else {
+          const bookData = getBookData(state.currentBook);
+          const preset = (bookData.presets || []).find((p) => p.id === pid);
+          if (preset) {
+            preset.masked = !preset.masked;
+            saveStore();
+          }
+        }
+        renderModalContent(true);
       } else if (action === 'bind-cur-chat') {
         bindCurrentStateToScope('chat');
       } else if (action === 'bind-cur-char') {
@@ -6267,6 +6458,14 @@
         state.store.theme = target.dataset.val;
         saveStore();
         renderModalContent(true);
+      } else if (action === 'set-preset-mask') {
+        const val = target.dataset.val;
+        if (['none', 'blur', 'first', 'hidden'].includes(val)) {
+          state.store.presetMaskMode = val;
+          state.revealedPresetIds.clear();
+          saveStore();
+          renderModalContent(true);
+        }
       } else if (action === 'toggle-btn-pos') {
         const key = target.dataset.key;
         state.store.buttons[key] = !state.store.buttons[key];
