@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.3.0';
+  const VERSION = '3.3.1';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
   const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
@@ -69,6 +69,9 @@
     entryViewMode: 'folder',
     presetUnknownRule: 'off',
     presetMaskMode: 'none',
+    homeDefaultMode: 'all',
+    entryPreviewMode: 'modal',
+    rememberLastView: false,
     favorites: [],
     scanConfig: {
       mode: 'whitelist',
@@ -125,6 +128,9 @@
         presetMaskMode: ['none', 'blur', 'first', 'hidden'].includes(parsed.presetMaskMode)
           ? parsed.presetMaskMode
           : 'none',
+        homeDefaultMode: parsed.homeDefaultMode === 'current' ? 'current' : 'all',
+        entryPreviewMode: parsed.entryPreviewMode === 'inline' ? 'inline' : 'modal',
+        rememberLastView: Boolean(parsed.rememberLastView),
         favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
         scanConfig: {
           mode: ['whitelist', 'blacklist', 'all'].includes(parsed.scanConfig?.mode)
@@ -197,6 +203,11 @@
     expandedSettingsUids: new Set(),
     expandedPreviewUids: new Set(),
     inlinePreviewDrafts: {},
+    previewModalUid: null,
+    suppressInputUntil: 0,
+    homeShowAllOverride: false,
+    lastSession: null,
+    forceScrollTop: false,
     entriesScrollTop: 0,
     singleFindOpen: false,
     singleFindText: '',
@@ -1191,6 +1202,47 @@
         opacity: 1;
         background: var(--nn-bg-hover);
       }
+      .nnwb-search-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+      }
+      .nnwb-search-row .nnwb-input {
+        flex: 1;
+        width: 100%;
+        min-width: 0;
+      }
+      .nnwb-submodal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 100020;
+        background: rgba(8, 10, 18, 0.58);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 14px;
+      }
+      .nnwb-submodal {
+        width: min(680px, 100%);
+        max-height: 86vh;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 14px;
+        border-radius: 16px;
+        background: var(--nn-bg);
+        border: 1px solid var(--nn-border);
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+        color: var(--nn-text);
+        overflow: hidden;
+      }
+      #${ROOT_ID}[data-theme="glass-dark"] .nnwb-submodal {
+        background: rgba(20, 25, 38, 0.92);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        border-color: rgba(255, 255, 255, 0.16);
+      }
       .nnwb-row-actions {
         display: flex;
         align-items: center;
@@ -1740,12 +1792,61 @@
   }
 
   function openModal(targetView = 'home') {
+    try {
+      if (DOC.activeElement && typeof DOC.activeElement.blur === 'function') {
+        DOC.activeElement.blur();
+      }
+    } catch {
+      // ignore
+    }
+    state.suppressInputUntil = Date.now() + 340;
     state.isOpen = true;
-    state.view = targetView;
     state.editingPreset = null;
     state.copyPanelUid = null;
+    state.previewModalUid = null;
     state.allBooksLimit = PAGE_SIZE;
     refreshBooksLite();
+
+    const canRestore =
+      state.store.rememberLastView &&
+      targetView === 'home' &&
+      state.lastSession &&
+      (state.lastSession.view !== 'book' ||
+        (state.lastSession.currentBook && state.allNames.includes(state.lastSession.currentBook)));
+
+    if (canRestore) {
+      const snap = state.lastSession;
+      state.view = snap.view || 'home';
+      state.bookTab = snap.bookTab || 'presets';
+      state.replaceSubTab = snap.replaceSubTab || 'single';
+      if (state.view === 'book' && snap.currentBook) {
+        state.currentBook = snap.currentBook;
+        if (state.bookTab === 'entries') {
+          state.entriesScrollTop = snap.scrollTop || 0;
+        }
+        ensureModalShell();
+        renderModalContent(false);
+        WB.getEntries(snap.currentBook)
+          .then((list) => {
+            if (!state.isOpen || state.view !== 'book' || state.currentBook !== snap.currentBook) return;
+            state.entries = list;
+            renderModalContent(true);
+            const bodyEl = DOC.getElementById(ROOT_ID)?.querySelector('#nnwb-body');
+            if (bodyEl && snap.scrollTop) bodyEl.scrollTop = snap.scrollTop;
+          })
+          .catch(() => {});
+        return;
+      }
+      if (state.view === 'cross') initCrossViewDefaults();
+      ensureModalShell();
+      renderModalContent(false);
+      const bodyEl = DOC.getElementById(ROOT_ID)?.querySelector('#nnwb-body');
+      if (bodyEl && snap.scrollTop) bodyEl.scrollTop = snap.scrollTop;
+      return;
+    }
+
+    state.view = targetView;
+    state.homeShowAllOverride = false;
     if (targetView === 'cross') initCrossViewDefaults();
     ensureModalShell();
     renderModalContent(false);
@@ -1771,9 +1872,18 @@
         return;
       }
     }
-    state.isOpen = false;
-    state.revealedPresetIds.clear();
     const root = DOC.getElementById(ROOT_ID);
+    const bodyEl = root?.querySelector('#nnwb-body');
+    state.lastSession = {
+      view: state.view,
+      currentBook: state.currentBook,
+      bookTab: state.bookTab,
+      replaceSubTab: state.replaceSubTab,
+      scrollTop: bodyEl ? bodyEl.scrollTop : 0,
+    };
+    state.isOpen = false;
+    state.previewModalUid = null;
+    state.revealedPresetIds.clear();
     if (root) root.remove();
   }
 
@@ -1788,6 +1898,7 @@
     state.expandedSettingsUids.clear();
     state.expandedPreviewUids.clear();
     state.inlinePreviewDrafts = {};
+    state.previewModalUid = null;
     state.entriesScrollTop = 0;
     state.singleFindOpen = false;
     state.loading = true;
@@ -2165,14 +2276,37 @@
       newFolderName: '',
       autoKeyFromTitle: true,
       extraKeys: '',
+      keepTagWrapper: false,
       items: [],
     };
+    state.forceScrollTop = true;
     renderModalContent(false);
   }
 
-  function parseBatchCreateText(rawText, mode, customDelimiter) {
+  function parseBatchCreateText(rawText, mode, customDelimiter, keepTagWrapper = false) {
     const normalized = String(rawText || '').replace(/\r\n?/g, '\n').trim();
     if (!normalized) return [];
+
+    const extractXmlTags = (text) => {
+      const re = /<([^\s<>\/"'=][^<>\/]*?)>([\s\S]*?)<\/\1>/g;
+      const found = [];
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const tagName = String(m[1] || '').trim();
+        const inner = String(m[2] || '').trim();
+        const full = String(m[0] || '').trim();
+        if (!tagName) continue;
+        found.push({
+          name: tagName.slice(0, 80),
+          content: keepTagWrapper ? full : inner || full,
+        });
+      }
+      return found;
+    };
+
+    if (mode === 'xml') {
+      return extractXmlTags(normalized);
+    }
 
     const cleanTitle = (line) =>
       String(line || '')
@@ -2207,7 +2341,11 @@
       return parts.map((p, i) => blockToItem(p, i)).filter(Boolean);
     }
 
-    // smart 模式：自动识别 Markdown 标题 / 【标题】 / [标题] / === 标题 === / --- 分隔线
+    // smart 模式：优先识别成对 <标签>...</标签>，再识别 Markdown 标题 / 【标题】 / [标题] / === 标题 === / --- 分隔线
+    const xmlItems = extractXmlTags(normalized);
+    if (xmlItems.length >= 1) {
+      return xmlItems;
+    }
     const lines = normalized.split('\n');
     const isHeadingLine = (line) => {
       const t = line.trim();
@@ -2277,7 +2415,7 @@
   function previewBatchCreate() {
     const bc = state.batchCreating;
     if (!bc) return;
-    const parsed = parseBatchCreateText(bc.rawText, bc.splitMode, bc.customDelimiter);
+    const parsed = parseBatchCreateText(bc.rawText, bc.splitMode, bc.customDelimiter, bc.keepTagWrapper);
     if (parsed.length === 0) {
       notify('请先粘贴要分条的文本内容', 'warning');
       return;
@@ -2293,7 +2431,7 @@
     if (!bookName || !bc) return;
     let items = Array.isArray(bc.items) && bc.items.length > 0
       ? bc.items
-      : parseBatchCreateText(bc.rawText, bc.splitMode, bc.customDelimiter);
+      : parseBatchCreateText(bc.rawText, bc.splitMode, bc.customDelimiter, bc.keepTagWrapper);
     items = items.filter((it) => (it.name || '').trim() || (it.content || '').trim());
     if (items.length === 0) {
       notify('没有可创建的条目，请先粘贴文本并预览分条', 'warning');
@@ -2422,6 +2560,7 @@
       insertAt: 'bottom',
       folderId: '',
     };
+    state.forceScrollTop = true;
     renderModalContent(false);
   }
 
@@ -4053,6 +4192,9 @@
       presetMaskMode: ['none', 'blur', 'first', 'hidden'].includes(parsed.presetMaskMode)
         ? parsed.presetMaskMode
         : state.store.presetMaskMode,
+      homeDefaultMode: parsed.homeDefaultMode === 'current' ? 'current' : state.store.homeDefaultMode,
+      entryPreviewMode: parsed.entryPreviewMode === 'inline' ? 'inline' : state.store.entryPreviewMode,
+      rememberLastView: typeof parsed.rememberLastView === 'boolean' ? parsed.rememberLastView : state.store.rememberLastView,
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
       scanConfig: {
         mode: ['whitelist', 'blacklist', 'all'].includes(parsed.scanConfig?.mode)
@@ -4148,6 +4290,7 @@
           <div id="nnwb-tabs-wrap"></div>
           <div class="nnwb-body" id="nnwb-body"></div>
         </div>
+        <div id="nnwb-submodal-host"></div>
       </div>
     `;
     DOC.body.appendChild(root);
@@ -4208,8 +4351,15 @@
         ? renderCrossView()
         : renderBookView();
 
+    const subHost = root.querySelector('#nnwb-submodal-host');
+    if (subHost) {
+      subHost.innerHTML = state.view === 'book' && state.previewModalUid != null ? renderEntryPreviewModal() : '';
+    }
     bindDynamicInputEvents(root);
-    if (preserveScroll) {
+    if (state.forceScrollTop) {
+      state.forceScrollTop = false;
+      bodyEl.scrollTop = 0;
+    } else if (preserveScroll) {
       bodyEl.scrollTop = savedScroll;
       if (state.view === 'book' && state.bookTab === 'entries') {
         state.entriesScrollTop = savedScroll;
@@ -4300,11 +4450,11 @@
       });
       const shown = matched.slice(0, state.allBooksLimit);
       return `
-        <div class="nnwb-toolbar">
+        <div class="nnwb-search-row">
           <input type="text" class="nnwb-input" id="nnwb-home-search" placeholder="输入世界书名或人设名搜索..." value="${escapeHtml(
             state.homeSearch
-          )}" style="flex:1;" />
-          <button type="button" class="nnwb-btn" data-action="clear-home-search">清空</button>
+          )}" />
+          <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="clear-home-search" title="清空搜索">✕</button>
         </div>
         <div class="nnwb-section">
           <div class="nnwb-section-head" style="cursor:default;">
@@ -4345,12 +4495,68 @@
     };
 
     const shownAll = !state.homeCollapsed.all ? state.allNames.slice(0, state.allBooksLimit) : [];
+    const currentOnlyMode = state.store.homeDefaultMode === 'current' && !state.homeShowAllOverride;
+    const currentBindCount =
+      state.currentCharList.length + state.currentChatBooks.length + state.currentUserBooks.length;
+    const currentBindBodyHtml =
+      currentBindCount === 0
+        ? `<div class="nnwb-empty">当前角色及 {{user}} 人设未绑定世界书</div>`
+        : `
+            ${
+              state.currentCharList.length > 0
+                ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">🎭 角色卡绑定世界书</div>
+                   ${state.currentCharList.map((n) => renderRow(n, false)).join('')}`
+                : ''
+            }
+            ${
+              state.currentChatBooks.length > 0
+                ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">💬 当前聊天绑定世界书</div>
+                   ${state.currentChatBooks.map((n) => renderRow(n, false)).join('')}`
+                : ''
+            }
+            ${
+              state.currentUserBooks.length > 0
+                ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">👤 当前 / 对应 {{user}} 世界书</div>
+                   ${state.currentUserBooks.map((u) => renderRow(u.name, false, u.owners)).join('')}`
+                : ''
+            }
+          `;
+
+    if (currentOnlyMode) {
+      return `
+        <div class="nnwb-search-row">
+          <input type="text" class="nnwb-input" id="nnwb-home-search" placeholder="搜索全部世界书或人设名（共 ${
+            state.allNames.length
+          } 本）..." value="" />
+        </div>
+        <div class="nnwb-toolbar">
+          <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="home-toggle-all-override">📚 查看全部世界书（${
+            state.allNames.length
+          }）</button>
+          <button type="button" class="nnwb-btn" data-action="go-cross">🔍 跨书同步</button>
+          <button type="button" class="nnwb-btn" data-action="home-refresh">刷新</button>
+        </div>
+        <div class="nnwb-section">
+          <div class="nnwb-section-head" style="cursor:default;">
+            <span>⭐ 当前角色与 {{user}} 绑定（${currentBindCount}）</span>
+          </div>
+          <div class="nnwb-section-list">${currentBindBodyHtml}</div>
+        </div>
+      `;
+    }
 
     return `
-      <div class="nnwb-toolbar">
+      <div class="nnwb-search-row">
         <input type="text" class="nnwb-input" id="nnwb-home-search" placeholder="搜索世界书名或人设名（共 ${
           state.allNames.length
-        } 本）..." value="" style="flex:1;" />
+        } 本）..." value="" />
+      </div>
+      <div class="nnwb-toolbar">
+        ${
+          state.store.homeDefaultMode === 'current'
+            ? `<button type="button" class="nnwb-btn" data-action="home-toggle-all-override">⭐ 只看当前绑定</button>`
+            : ''
+        }
         <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="go-cross">🔍 跨书同步</button>
         <button type="button" class="nnwb-btn" data-action="home-refresh">刷新</button>
       </div>
@@ -4367,29 +4573,8 @@
       ${renderCollapsibleSection(
         'currentChar',
         '⭐ 当前角色与 {{user}} 绑定',
-        state.currentCharList.length + state.currentChatBooks.length + state.currentUserBooks.length,
-        state.currentCharList.length === 0 && state.currentChatBooks.length === 0 && state.currentUserBooks.length === 0
-          ? `<div class="nnwb-empty">当前角色及 {{user}} 人设未绑定世界书</div>`
-          : `
-              ${
-                state.currentCharList.length > 0
-                  ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">🎭 角色卡绑定世界书</div>
-                     ${state.currentCharList.map((n) => renderRow(n, false)).join('')}`
-                  : ''
-              }
-              ${
-                state.currentChatBooks.length > 0
-                  ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">💬 当前聊天绑定世界书</div>
-                     ${state.currentChatBooks.map((n) => renderRow(n, false)).join('')}`
-                  : ''
-              }
-              ${
-                state.currentUserBooks.length > 0
-                  ? `<div class="nnwb-muted" style="padding:6px 12px 2px;">👤 当前 / 对应 {{user}} 世界书</div>
-                     ${state.currentUserBooks.map((u) => renderRow(u.name, false, u.owners)).join('')}`
-                  : ''
-              }
-            `
+        currentBindCount,
+        currentBindBodyHtml
       )}
 
       ${renderCollapsibleSection(
@@ -4825,6 +5010,51 @@
     `;
   }
 
+  function renderEntryPreviewModal() {
+    const uid = state.previewModalUid;
+    if (uid == null) return '';
+    const e = state.entries.find((item) => item.uid === uid);
+    if (!e) return '';
+    const dKey = `${state.currentBook}:${e.uid}`;
+    const curText =
+      dKey in state.inlinePreviewDrafts
+        ? state.inlinePreviewDrafts[dKey]
+        : state.unsavedDrafts[dKey]?.content ?? e.content ?? '';
+    const isDirty = curText !== (e.content || '');
+    return `
+      <div class="nnwb-submodal-backdrop" data-action="close-preview-modal-backdrop">
+        <div class="nnwb-submodal" role="dialog" aria-modal="true">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">
+              <div class="nnwb-switch ${e.enabled ? 'on' : ''}" data-action="toggle-entry" data-uid="${e.uid}" title="切换开启/关闭"></div>
+              <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(
+                e.name || `(UID ${e.uid})`
+              )}</strong>
+            </div>
+            <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="close-preview-modal">✕</button>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span class="nnwb-muted" data-preview-info="${e.uid}">📝 约 ${curText.length} 字 / ~${estimateTokens(
+      curText
+    )} tokens${isDirty ? ' · 未保存' : ''}</span>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="preview-modal-copy" data-uid="${e.uid}">📋 复制</button>
+              <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-edit" data-uid="${e.uid}">✏️ 精修</button>
+              <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="inline-preview-save" data-uid="${
+                e.uid
+              }">💾 保存</button>
+            </div>
+          </div>
+          <textarea class="nnwb-textarea nnwb-inline-preview-ta" data-uid="${
+            e.uid
+          }" style="flex:1; min-height:42vh; font-size:13px; line-height:1.6;" placeholder="编辑条目正文...">${escapeHtml(
+      curText
+    )}</textarea>
+        </div>
+      </div>
+    `;
+  }
+
   function renderEntryInlineSettings(entry) {
     const stratType = getEntryStrategyType(entry);
     const posVal = getPositionSelectValue(entry);
@@ -5007,6 +5237,7 @@
         <div class="nnwb-pills">
           ${[
             ['smart', '✨ 智能分条'],
+            ['xml', '🏷️ <标签>切分'],
             ['blank', '📄 按空行分段'],
             ['custom', '✂️ 自定义分隔符'],
           ]
@@ -5025,7 +5256,14 @@
               : ''
           }
         </div>
-        <textarea class="nnwb-textarea" id="nnwb-bc-raw" style="min-height:130px;" placeholder="把任意格式的文本整段粘贴进来（支持 ## 标题、【标题】、[标题]、--- 分隔线或空行分段）...">${escapeHtml(
+        ${
+          bc.splitMode === 'smart' || bc.splitMode === 'xml'
+            ? `<label class="nnwb-muted" style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                <input type="checkbox" id="nnwb-bc-keep-tag" ${bc.keepTagWrapper ? 'checked' : ''} /> 识别 &lt;标签&gt; 时正文保留原 &lt;标签&gt; 包裹
+              </label>`
+            : ''
+        }
+        <textarea class="nnwb-textarea" id="nnwb-bc-raw" style="min-height:130px;" placeholder="把任意格式的文本整段粘贴进来（支持 <标签>文本</标签>、## 标题、【标题】、[标题]、--- 分隔线或空行分段）...">${escapeHtml(
           bc.rawText || ''
         )}</textarea>
         <div class="nnwb-toolbar" style="justify-content:space-between;">
@@ -5546,10 +5784,17 @@
     const ungroupedFiltered = filtered.filter((e) => !groupedUidSet.has(e.uid));
 
     return `
-      <div class="nnwb-toolbar">
+      <div class="nnwb-search-row">
         <input type="text" class="nnwb-input" id="nnwb-entry-search" placeholder="搜索条目标题或正文..." value="${escapeHtml(
           state.entrySearch
-        )}" style="flex:1;" />
+        )}" />
+        ${
+          state.entrySearch
+            ? `<button type="button" class="nnwb-btn nnwb-btn-sm" data-action="clear-entry-search" title="清空搜索">✕</button>`
+            : ''
+        }
+      </div>
+      <div class="nnwb-toolbar">
         <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="new-entry-open">＋ 新建</button>
         <button type="button" class="nnwb-btn ${state.batchCreating ? 'nnwb-btn-primary' : ''}" data-action="batch-create-open">📥 批量新建</button>
         <button type="button" class="nnwb-btn ${state.editingFolder ? 'nnwb-btn-primary' : ''}" data-action="folder-new">📁 文件夹</button>
@@ -5557,6 +5802,7 @@
         <button type="button" class="nnwb-btn ${state.showBookAuditBar ? 'nnwb-btn-primary' : ''}" data-action="toggle-book-audit">🧹 体检</button>
         <button type="button" class="nnwb-btn ${state.showBookExportBar ? 'nnwb-btn-primary' : ''}" data-action="toggle-book-export">📄 导出</button>
         <button type="button" class="nnwb-btn" data-action="entry-refresh">刷新</button>
+        <button type="button" class="nnwb-btn" data-action="scroll-body-top" title="快速回到顶部">⬆ 回顶</button>
       </div>
       ${
         state.showBookExportBar
@@ -6454,6 +6700,45 @@
       </div>
 
       <div class="nnwb-card">
+        <strong>🧭 界面与交互偏好</strong>
+        <div class="nnwb-muted">打开面板时默认呈现：</div>
+        <div class="nnwb-pills">
+          ${[
+            ['all', '📚 完整首页（全部世界书）'],
+            ['current', '⭐ 仅当前角色与 {{user}} 绑定'],
+          ]
+            .map(
+              ([val, label]) =>
+                `<button type="button" class="nnwb-pill ${
+                  (state.store.homeDefaultMode || 'all') === val ? 'active' : ''
+                }" data-action="set-home-default-mode" data-val="${val}">${label}</button>`
+            )
+            .join('')}
+        </div>
+        <div class="nnwb-muted" style="margin-top:4px;">点击条目标题时的预览方式：</div>
+        <div class="nnwb-pills">
+          ${[
+            ['modal', '🪟 完整小弹窗（视野更大）'],
+            ['inline', '📝 列表原地展开'],
+          ]
+            .map(
+              ([val, label]) =>
+                `<button type="button" class="nnwb-pill ${
+                  (state.store.entryPreviewMode || 'modal') === val ? 'active' : ''
+                }" data-action="set-entry-preview-mode" data-val="${val}">${label}</button>`
+            )
+            .join('')}
+        </div>
+        <div class="nnwb-row" style="padding:6px 0 0; border-top:1px solid var(--nn-border); margin-top:4px;">
+          <div>
+            <div>🔄 记住上次停留的页面与状态</div>
+            <div class="nnwb-muted">关闭面板再点开时，自动回到刚刚停着的世界书、标签页与位置</div>
+          </div>
+          <div class="nnwb-switch ${state.store.rememberLastView ? 'on' : ''}" data-action="toggle-remember-last-view"></div>
+        </div>
+      </div>
+
+      <div class="nnwb-card">
         <strong>🙈 预设名称隐私遮罩</strong>
         <div class="nnwb-muted">在外面打开怕社死时开启～开启后全部预设名自动遮罩，点预设名旁的小眼睛可临时偷看，关闭面板后自动重新遮罩；正常模式下点小眼睛也可单独给某条预设打码。</div>
         <div class="nnwb-pills">
@@ -6619,7 +6904,8 @@
             state.batchCreating.items = parseBatchCreateText(
               state.batchCreating.rawText,
               state.batchCreating.splitMode,
-              state.batchCreating.customDelimiter
+              state.batchCreating.customDelimiter,
+              state.batchCreating.keepTagWrapper
             );
           }
           renderModalContent(true);
@@ -6701,9 +6987,11 @@
           state.editingFolder = null;
           renderModalContent(false);
         } else {
+          state.forceScrollTop = true;
           startNewFolder();
         }
       } else if (action === 'folder-edit') {
+        state.forceScrollTop = true;
         startEditFolder(target.dataset.id);
       } else if (action === 'folder-cancel') {
         state.editingFolder = null;
@@ -7037,11 +7325,43 @@
         moveEntry(Number(target.dataset.uid), -1);
       } else if (action === 'move-entry-down') {
         moveEntry(Number(target.dataset.uid), 1);
+      } else if (action === 'home-toggle-all-override') {
+        state.homeShowAllOverride = !state.homeShowAllOverride;
+        renderModalContent(false);
+      } else if (action === 'clear-entry-search') {
+        state.entrySearch = '';
+        renderModalContent(false);
+      } else if (action === 'scroll-body-top') {
+        const bodyEl = root.querySelector('#nnwb-body');
+        if (bodyEl) bodyEl.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (action === 'toggle-entry-preview') {
         const id = Number(target.dataset.uid);
-        if (state.expandedPreviewUids.has(id)) state.expandedPreviewUids.delete(id);
-        else state.expandedPreviewUids.add(id);
+        if ((state.store.entryPreviewMode || 'modal') === 'modal') {
+          state.previewModalUid = state.previewModalUid === id ? null : id;
+        } else {
+          if (state.expandedPreviewUids.has(id)) state.expandedPreviewUids.delete(id);
+          else state.expandedPreviewUids.add(id);
+        }
         renderModalContent(true);
+      } else if (action === 'close-preview-modal') {
+        state.previewModalUid = null;
+        renderModalContent(true);
+      } else if (action === 'close-preview-modal-backdrop') {
+        if (e.target === target) {
+          state.previewModalUid = null;
+          renderModalContent(true);
+        }
+      } else if (action === 'preview-modal-copy') {
+        const id = Number(target.dataset.uid);
+        const orig = state.entries.find((item) => item.uid === id);
+        const dKey = `${state.currentBook}:${id}`;
+        const curText =
+          dKey in state.inlinePreviewDrafts
+            ? state.inlinePreviewDrafts[dKey]
+            : state.unsavedDrafts[dKey]?.content ?? orig?.content ?? '';
+        copyTextToClipboard(curText).then((ok) =>
+          notify(ok ? '已复制条目正文' : '复制失败', ok ? 'success' : 'error')
+        );
       } else if (action === 'inline-preview-save') {
         saveInlinePreviewEntry(Number(target.dataset.uid));
       } else if (action === 'toggle-single-find') {
@@ -7053,6 +7373,7 @@
         if (state.view === 'book' && state.bookTab === 'entries') {
           state.entriesScrollTop = root.querySelector('#nnwb-body')?.scrollTop || 0;
         }
+        state.previewModalUid = null;
         const id = Number(target.dataset.uid);
         const found = state.entries.find((item) => item.uid === id);
         if (found) {
@@ -7124,6 +7445,26 @@
           saveStore();
           renderModalContent(true);
         }
+      } else if (action === 'set-home-default-mode') {
+        const val = target.dataset.val;
+        if (['all', 'current'].includes(val)) {
+          state.store.homeDefaultMode = val;
+          state.homeShowAllOverride = false;
+          saveStore();
+          renderModalContent(true);
+        }
+      } else if (action === 'set-entry-preview-mode') {
+        const val = target.dataset.val;
+        if (['modal', 'inline'].includes(val)) {
+          state.store.entryPreviewMode = val;
+          state.previewModalUid = null;
+          saveStore();
+          renderModalContent(true);
+        }
+      } else if (action === 'toggle-remember-last-view') {
+        state.store.rememberLastView = !state.store.rememberLastView;
+        saveStore();
+        renderModalContent(true);
       } else if (action === 'toggle-btn-pos') {
         const key = target.dataset.key;
         state.store.buttons[key] = !state.store.buttons[key];
@@ -7224,6 +7565,11 @@
     const bindSearch = (id, key, preserveScroll = false) => {
       const input = root.querySelector(`#${id}`);
       if (!input) return;
+      input.addEventListener('focus', (e) => {
+        if (Date.now() < state.suppressInputUntil) {
+          e.target.blur();
+        }
+      });
       input.addEventListener('input', (e) => {
         state[key] = e.target.value;
         if (key === 'homeSearch') state.allBooksLimit = PAGE_SIZE;
@@ -7388,6 +7734,19 @@
     });
     root.querySelector('#nnwb-bc-delim')?.addEventListener('input', (e) => {
       if (state.batchCreating) state.batchCreating.customDelimiter = e.target.value;
+    });
+    root.querySelector('#nnwb-bc-keep-tag')?.addEventListener('change', (e) => {
+      if (!state.batchCreating) return;
+      state.batchCreating.keepTagWrapper = e.target.checked;
+      if ((state.batchCreating.rawText || '').trim()) {
+        state.batchCreating.items = parseBatchCreateText(
+          state.batchCreating.rawText,
+          state.batchCreating.splitMode,
+          state.batchCreating.customDelimiter,
+          state.batchCreating.keepTagWrapper
+        );
+        renderModalContent(true);
+      }
     });
     root.querySelector('#nnwb-bc-raw')?.addEventListener('input', (e) => {
       if (state.batchCreating) state.batchCreating.rawText = e.target.value;
