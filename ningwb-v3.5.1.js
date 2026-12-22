@@ -1,7 +1,10 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.5.0';
+  const VERSION = '3.5.1';
+  const FONT_DB_NAME = 'nnwb_local_fonts_db';
+  const FONT_STORE_NAME = 'fonts';
+  const FONT_RECORD_KEY = 'active_font';
   const STORAGE_KEY = 'nnwb_manager_store_v2';
   const BACKUP_STORAGE_KEY = 'nnwb_manager_store_v2_autobak';
   const LEGACY_STORAGE_KEY = 'nnwb_manager_store_v1';
@@ -54,6 +57,16 @@
   }
 
   const CHANGELOG = [
+    {
+      ver: 'v3.5.1',
+      items: [
+        '新增「🔄 同步同名」：编辑或预览条目后，可一键列出其他世界书中的同名条目并直接勾选覆盖（可选同步灯态/位置/深度），免去跨书页手动扫描',
+        '字体美化新增「📁 本地字体文件」：支持直接选择手机/电脑本地 .ttf / .otf / .woff2 / .woff 字体文件，存大容量本地库不爆缓存',
+        '优化「夜间毛玻璃」居中弹窗质感：大幅调轻深色底并拉高模糊度与玻璃高光边，且联动透明度滑块，彻底消除发黑感',
+        '条目列表新增「🔵 蓝灯」「🟢 绿灯」一键筛选胶囊；批量模式新增「⚙️ 批量改参数」支持统一修改灯态/位置/深度/顺序/概率',
+        '首页搜索框旁新增「📚 搜书名 / 🔎 搜条目」切换，可一键全库搜正文与关键词并直达精修',
+      ],
+    },
     {
       ver: 'v3.5.0',
       items: [
@@ -128,6 +141,8 @@
     fontPreset: 'default',
     customFontUrl: '',
     customFontName: '',
+    localFontName: '',
+    localFontSize: 0,
     fontSize: 13,
     customCss: '',
     customCssSkins: [],
@@ -189,9 +204,11 @@
         floatingSize: Number.isFinite(Number(parsed.floatingSize)) ? Math.max(28, Math.min(64, Number(parsed.floatingSize))) : DEFAULT_STORE.floatingSize,
         floatingIdleOpacity: Number.isFinite(Number(parsed.floatingIdleOpacity)) ? Math.max(10, Math.min(85, Number(parsed.floatingIdleOpacity))) : DEFAULT_STORE.floatingIdleOpacity,
         floatingTuckDepth: Number.isFinite(Number(parsed.floatingTuckDepth)) ? Math.max(0, Math.min(80, Number(parsed.floatingTuckDepth))) : DEFAULT_STORE.floatingTuckDepth,
-        fontPreset: ['default', 'serif', 'round', 'mono', 'custom'].includes(parsed.fontPreset) ? parsed.fontPreset : 'default',
+        fontPreset: ['default', 'serif', 'round', 'mono', 'custom', 'local'].includes(parsed.fontPreset) ? parsed.fontPreset : 'default',
         customFontUrl: typeof parsed.customFontUrl === 'string' ? parsed.customFontUrl.trim() : '',
         customFontName: typeof parsed.customFontName === 'string' ? parsed.customFontName.trim() : '',
+        localFontName: typeof parsed.localFontName === 'string' ? parsed.localFontName.trim() : '',
+        localFontSize: Number.isFinite(Number(parsed.localFontSize)) ? Math.max(0, Number(parsed.localFontSize)) : 0,
         fontSize: Number.isFinite(Number(parsed.fontSize)) ? Math.max(12, Math.min(18, Number(parsed.fontSize))) : 13,
         customCss: typeof parsed.customCss === 'string' ? parsed.customCss : '',
         customCssSkins: Array.isArray(parsed.customCssSkins)
@@ -366,6 +383,16 @@
     batchScope: 'all',
     batchCaseSensitive: false,
     batchPreview: null,
+    // v3.5.1: 本地字体 URL、同名条目一键同步、批量改参数、首页全库搜条目
+    localFontObjectUrl: '',
+    localFontLoading: false,
+    sameNameSync: null,
+    batchParamOpen: false,
+    batchParamDraft: { strategy: '', position: '', depth: '', order: '', probability: '' },
+    homeSearchScope: 'book',
+    homeEntrySearching: false,
+    homeEntryResults: [],
+    homeEntrySearchQuery: '',
     loading: false,
   };
 
@@ -1381,10 +1408,14 @@
         justify-content: center;
         padding: 14px;
       }
-      #${ROOT_ID}[data-theme="glass-dark"] .nnwb-submodal-backdrop,
+      #${ROOT_ID}[data-theme="glass-dark"] .nnwb-submodal-backdrop {
+        background: rgba(12, 18, 30, 0.16);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+      }
       #${ROOT_ID}[data-theme="glass-ice"] .nnwb-submodal-backdrop,
       #${ROOT_ID}[data-theme="glass-ios26"] .nnwb-submodal-backdrop {
-        background: rgba(12, 18, 30, 0.28);
+        background: rgba(12, 18, 30, 0.20);
         backdrop-filter: blur(10px);
         -webkit-backdrop-filter: blur(10px);
       }
@@ -1404,11 +1435,11 @@
         animation: nnwbPopIn 0.16s ease-out;
       }
       #${ROOT_ID}[data-theme="glass-dark"] .nnwb-submodal {
-        background: linear-gradient(145deg, rgba(44, 54, 76, 0.62), rgba(24, 30, 46, 0.56));
-        backdrop-filter: blur(34px) saturate(180%);
-        -webkit-backdrop-filter: blur(34px) saturate(180%);
-        border: 1px solid rgba(255, 255, 255, 0.24);
-        box-shadow: 0 22px 56px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+        background: var(--nn-submodal-bg, linear-gradient(145deg, rgba(66, 82, 114, 0.36), rgba(34, 42, 62, 0.30)));
+        backdrop-filter: var(--nn-submodal-blur, blur(38px) saturate(190%));
+        -webkit-backdrop-filter: var(--nn-submodal-blur, blur(38px) saturate(190%));
+        border: 1px solid rgba(255, 255, 255, 0.30);
+        box-shadow: 0 22px 56px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.36);
       }
       #${ROOT_ID}[data-theme="glass-ice"] .nnwb-submodal {
         background: linear-gradient(145deg, rgba(226, 242, 255, 0.72), rgba(198, 228, 255, 0.62));
@@ -3605,6 +3636,118 @@
   }
 
   // ===== v3.0: 液态玻璃实时调节、红绿 Diff、合并编辑、同步设置、导出纯文本 =====
+  function openFontDb() {
+    return new Promise((resolve, reject) => {
+      try {
+        const idb = WIN.indexedDB || (typeof indexedDB !== 'undefined' ? indexedDB : null);
+        if (!idb) return reject(new Error('当前环境不支持本地字体库'));
+        const req = idb.open(FONT_DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(FONT_STORE_NAME)) {
+            db.createObjectStore(FONT_STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('打开本地字体库失败'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  async function saveLocalFontFile(file) {
+    if (!file) return;
+    const extOk = /\.(ttf|otf|woff2?|ttc)$/i.test(file.name || '');
+    if (!extOk) {
+      notify('请选择 .ttf / .otf / .woff2 / .woff 格式的字体文件', 'warning');
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const mime = file.type || 'font/ttf';
+      const db = await openFontDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(FONT_STORE_NAME, 'readwrite');
+        tx.objectStore(FONT_STORE_NAME).put({ name: file.name, size: file.size || buf.byteLength, mime, buffer: buf }, FONT_RECORD_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('写入本地字体失败'));
+      });
+      try { db.close(); } catch {}
+      const UrlApi = WIN.URL || URL;
+      if (state.localFontObjectUrl) {
+        try { UrlApi.revokeObjectURL(state.localFontObjectUrl); } catch {}
+      }
+      const BlobCtor = WIN.Blob || Blob;
+      state.localFontObjectUrl = UrlApi.createObjectURL(new BlobCtor([buf], { type: mime }));
+      state.store.fontPreset = 'local';
+      state.store.localFontName = file.name;
+      state.store.localFontSize = file.size || buf.byteLength;
+      saveStore();
+      applyCustomFontAndCss();
+      notify(`已导入本地字体「${file.name}」`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`本地字体导入失败：${err.message}`, 'error');
+    }
+  }
+
+  async function loadLocalFontFromDb() {
+    if (state.localFontLoading || state.localFontObjectUrl) return;
+    state.localFontLoading = true;
+    try {
+      const db = await openFontDb();
+      const rec = await new Promise((resolve, reject) => {
+        const tx = db.transaction(FONT_STORE_NAME, 'readonly');
+        const req = tx.objectStore(FONT_STORE_NAME).get(FONT_RECORD_KEY);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+      try { db.close(); } catch {}
+      if (rec && rec.buffer) {
+        const BlobCtor = WIN.Blob || Blob;
+        const UrlApi = WIN.URL || URL;
+        state.localFontObjectUrl = UrlApi.createObjectURL(new BlobCtor([rec.buffer], { type: rec.mime || 'font/ttf' }));
+        if (rec.name && !state.store.localFontName) {
+          state.store.localFontName = rec.name;
+          state.store.localFontSize = rec.size || rec.buffer.byteLength || 0;
+        }
+        applyCustomFontAndCss();
+      }
+    } catch {
+      // ignore in environments without IndexedDB
+    } finally {
+      state.localFontLoading = false;
+    }
+  }
+
+  async function clearLocalFontFile() {
+    try {
+      const db = await openFontDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(FONT_STORE_NAME, 'readwrite');
+        tx.objectStore(FONT_STORE_NAME).delete(FONT_RECORD_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      try { db.close(); } catch {}
+    } catch {
+      // ignore
+    }
+    const UrlApi = WIN.URL || URL;
+    if (state.localFontObjectUrl) {
+      try { UrlApi.revokeObjectURL(state.localFontObjectUrl); } catch {}
+      state.localFontObjectUrl = '';
+    }
+    state.store.localFontName = '';
+    state.store.localFontSize = 0;
+    if (state.store.fontPreset === 'local') state.store.fontPreset = 'default';
+    saveStore();
+    applyCustomFontAndCss();
+    notify('已清除本地导入字体', 'info');
+    renderModalContent(true);
+  }
+
   function applyCustomFontAndCss() {
     // 1. 字体美化与字号
     const preset = state.store.fontPreset || 'default';
@@ -3622,6 +3765,14 @@
       fontStack = '"PingFang SC", "Hiragino Maru Gothic ProN", "YouYuan", "Microsoft YaHei", sans-serif';
     } else if (preset === 'mono') {
       fontStack = '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    } else if (preset === 'local') {
+      if (linkEl) linkEl.remove();
+      if (state.localFontObjectUrl) {
+        fontFaceCss = `@font-face { font-family: "NNWB_LocalFont"; src: url("${state.localFontObjectUrl}"); font-display: swap; }`;
+        fontStack = `"NNWB_LocalFont", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      } else {
+        loadLocalFontFromDb();
+      }
     } else if (preset === 'custom' && customUrl) {
       const isDirectFont = /\.(woff2?|ttf|otf)(\?.*)?$/i.test(customUrl);
       if (isDirectFont) {
@@ -3687,6 +3838,14 @@
           `linear-gradient(145deg, rgba(38, 46, 64, ${op.toFixed(2)}), rgba(20, 24, 36, ${opBot.toFixed(2)}))`
         );
         root.style.setProperty('--nn-blur', `blur(${blurPx}px) saturate(165%)`);
+        const subTop = Math.max(0.22, Math.min(0.54, +(op * 0.92).toFixed(2)));
+        const subBot = Math.max(0.18, Math.min(0.46, +(subTop - 0.06).toFixed(2)));
+        const subBlur = Math.max(28, Math.min(46, blurPx + 14));
+        root.style.setProperty(
+          '--nn-submodal-bg',
+          `linear-gradient(145deg, rgba(66, 82, 114, ${subTop.toFixed(2)}), rgba(34, 42, 62, ${subBot.toFixed(2)}))`
+        );
+        root.style.setProperty('--nn-submodal-blur', `blur(${subBlur}px) saturate(190%)`);
       } else if (t === 'glass-ice') {
         const iceOp = Math.min(0.88, +(op + 0.16).toFixed(2));
         const iceBot = Math.min(0.82, +(op + 0.08).toFixed(2));
@@ -3707,6 +3866,8 @@
     } else {
       root.style.removeProperty('--nn-bg');
       root.style.removeProperty('--nn-blur');
+      root.style.removeProperty('--nn-submodal-bg');
+      root.style.removeProperty('--nn-submodal-blur');
     }
   }
 
@@ -4341,6 +4502,333 @@
     } finally {
       state.chatTokenLoading = false;
       renderModalContent(true);
+    }
+  }
+
+  async function openSameNameSyncModal(uid, sourceMode = 'entry') {
+    const found = state.entries.find((item) => item.uid === uid);
+    if (!found) {
+      notify('未找到当前条目', 'warning');
+      return;
+    }
+    const dKey = `${state.currentBook}:${uid}`;
+    let entryName = found.name || '';
+    let content = found.content || '';
+    if (sourceMode === 'single') {
+      entryName = (state.singleDraftName ?? entryName).trim();
+      content = state.singleDraftContent ?? content;
+    } else if (sourceMode === 'preview') {
+      entryName = (
+        dKey in state.inlinePreviewNameDrafts
+          ? state.inlinePreviewNameDrafts[dKey]
+          : state.unsavedDrafts[dKey]?.name ?? entryName
+      ).trim();
+      content =
+        dKey in state.inlinePreviewDrafts
+          ? state.inlinePreviewDrafts[dKey]
+          : state.unsavedDrafts[dKey]?.content ?? content;
+    } else {
+      entryName = entryName.trim();
+    }
+    if (!entryName) {
+      notify('当前条目没有标题，无法按同名匹配其他世界书', 'warning');
+      return;
+    }
+
+    state.sameNameSync = {
+      sourceBook: state.currentBook,
+      uid,
+      entryName,
+      content,
+      sourceEntry: JSON.parse(JSON.stringify(found)),
+      loading: true,
+      matches: [],
+      selectedBooks: new Set(),
+      syncMeta: false,
+    };
+    renderModalContent(true);
+
+    try {
+      const allBooks = WB.getAllNames().filter((n) => n !== state.currentBook);
+      const matches = [];
+      const BATCH = 10;
+      for (let i = 0; i < allBooks.length; i += BATCH) {
+        const chunk = allBooks.slice(i, i + BATCH);
+        const results = await Promise.all(
+          chunk.map(async (bName) => {
+            try {
+              const list = await WB.getEntries(bName);
+              const hits = list.filter((it) => (it.name || '').trim() === entryName);
+              return hits.map((h) => ({
+                bookName: bName,
+                uid: h.uid,
+                enabled: Boolean(h.enabled),
+                oldLen: (h.content || '').length,
+                isDiff: (h.content || '') !== content,
+              }));
+            } catch {
+              return [];
+            }
+          })
+        );
+        results.forEach((arr) => arr.forEach((m) => matches.push(m)));
+      }
+      if (!state.sameNameSync || state.sameNameSync.uid !== uid) return;
+      state.sameNameSync.loading = false;
+      state.sameNameSync.matches = matches;
+      matches.forEach((m) => {
+        if (m.isDiff) state.sameNameSync.selectedBooks.add(`${m.bookName}::${m.uid}`);
+      });
+      if (state.sameNameSync.selectedBooks.size === 0 && matches.length > 0) {
+        matches.forEach((m) => state.sameNameSync.selectedBooks.add(`${m.bookName}::${m.uid}`));
+      }
+      renderModalContent(true);
+    } catch (err) {
+      if (state.sameNameSync) state.sameNameSync.loading = false;
+      notify(`查找同名条目失败：${err.message}`, 'error');
+      renderModalContent(true);
+    }
+  }
+
+  async function executeSameNameSync() {
+    const ctx = state.sameNameSync;
+    if (!ctx || ctx.loading) return;
+    const chosen = ctx.matches.filter((m) => ctx.selectedBooks.has(`${m.bookName}::${m.uid}`));
+    if (chosen.length === 0) {
+      notify('请先勾选至少一本要覆盖的世界书', 'warning');
+      return;
+    }
+    const byBook = new Map();
+    chosen.forEach((m) => {
+      if (!byBook.has(m.bookName)) byBook.set(m.bookName, new Set());
+      byBook.get(m.bookName).add(m.uid);
+    });
+    let okBooks = 0;
+    let okEntries = 0;
+    const srcE = ctx.sourceEntry;
+    try {
+      for (const [bName, uidSet] of byBook.entries()) {
+        await WB.updateEntries(bName, (list) =>
+          list.map((it) => {
+            if (!uidSet.has(it.uid)) return it;
+            okEntries++;
+            if (!ctx.syncMeta) {
+              return { ...it, content: ctx.content };
+            }
+            return {
+              ...it,
+              content: ctx.content,
+              strategy: srcE.strategy ? JSON.parse(JSON.stringify(srcE.strategy)) : it.strategy,
+              position: srcE.position ? JSON.parse(JSON.stringify(srcE.position)) : it.position,
+              probability: srcE.probability ?? it.probability,
+            };
+          })
+        );
+        okBooks++;
+      }
+      state.sameNameSync = null;
+      notify(`已将「${ctx.entryName}」同步覆盖至 ${okBooks} 本世界书（共 ${okEntries} 条）`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`同步覆盖失败：${err.message}`, 'error');
+    }
+  }
+
+  function renderSameNameSyncModal() {
+    const ctx = state.sameNameSync;
+    if (!ctx) return '';
+    const selCount = ctx.selectedBooks.size;
+    return `
+      <div class="nnwb-submodal-backdrop" data-action="close-samename-backdrop">
+        <div class="nnwb-submodal" role="dialog" aria-modal="true">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <strong>🔄 同步同名条目：「${escapeHtml(ctx.entryName)}」</strong>
+            <button type="button" class="nnwb-btn nnwb-btn-icon nnwb-btn-sm" data-action="close-samename">✕</button>
+          </div>
+          <div class="nnwb-muted">将当前正文（约 ${ctx.content.length} 字）直接覆盖到其他世界书中的同名条目，无需手动去跨书页扫描。</div>
+          ${
+            ctx.loading
+              ? `<div class="nnwb-empty">正在快速查找所有世界书中的同名条目...</div>`
+              : ctx.matches.length === 0
+              ? `<div class="nnwb-empty">其他世界书中暂未找到名为「${escapeHtml(ctx.entryName)}」的条目</div>`
+              : `
+                <div class="nnwb-toolbar" style="justify-content:space-between;">
+                  <span class="nnwb-muted">找到 <b>${ctx.matches.length}</b> 处同名条目（已勾 <b>${selCount}</b> 处）</span>
+                  <div style="display:flex; gap:6px;">
+                    <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="samename-select-all">全选</button>
+                    <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="samename-select-none">全不选</button>
+                  </div>
+                </div>
+                <div style="overflow-y:auto; max-height:42vh; display:flex; flex-direction:column; gap:6px;">
+                  ${ctx.matches
+                    .map((m) => {
+                      const key = `${m.bookName}::${m.uid}`;
+                      const checked = ctx.selectedBooks.has(key);
+                      return `
+                        <label class="nnwb-card" style="margin:0; padding:8px 10px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:8px; cursor:pointer;">
+                          <div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">
+                            <input type="checkbox" data-action="toggle-samename-item" data-key="${escapeHtml(key)}" ${checked ? 'checked' : ''} />
+                            <span style="font-weight:600; word-break:break-all;">📖 ${escapeHtml(m.bookName)}</span>
+                          </div>
+                          <div style="display:flex; gap:5px; flex-shrink:0; align-items:center;">
+                            <span class="nnwb-badge ${m.isDiff ? 'nnwb-badge-blue' : 'nnwb-badge-green'}">${m.isDiff ? '内容不同' : '已一致'}</span>
+                            <span class="nnwb-badge nnwb-badge-muted">原 ${m.oldLen} 字</span>
+                          </div>
+                        </label>
+                      `;
+                    })
+                    .join('')}
+                </div>
+                <label class="nnwb-muted" style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                  <input type="checkbox" id="nnwb-samename-meta" ${ctx.syncMeta ? 'checked' : ''} /> 同时覆盖蓝/绿灯、插入位置、深度与顺序（不勾则仅覆盖正文）
+                </label>
+                <div class="nnwb-toolbar" style="justify-content:flex-end;">
+                  <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="close-samename">取消</button>
+                  <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="confirm-samename-sync" ${
+                    selCount === 0 ? 'disabled' : ''
+                  }>⚡ 一键覆盖所选（${selCount}）</button>
+                </div>
+              `
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  async function applyBatchParamUpdate() {
+    const bookName = state.currentBook;
+    const uids = new Set(state.batchSelectedUids);
+    if (!bookName || uids.size === 0) {
+      notify('请先勾选至少一条世界书', 'warning');
+      return;
+    }
+    const p = state.batchParamDraft || {};
+    const hasStrategy = ['constant', 'selective', 'vectorized'].includes(p.strategy);
+    const hasPos = Boolean(p.position);
+    const hasDepth = String(p.depth ?? '').trim() !== '' && Number.isFinite(Number(p.depth));
+    const hasOrder = String(p.order ?? '').trim() !== '' && Number.isFinite(Number(p.order));
+    const hasProb = String(p.probability ?? '').trim() !== '' && Number.isFinite(Number(p.probability));
+    if (!hasStrategy && !hasPos && !hasDepth && !hasOrder && !hasProb) {
+      notify('请至少设置一项要批量修改的参数', 'warning');
+      return;
+    }
+    try {
+      await WB.updateEntries(bookName, (list) =>
+        list.map((e) => {
+          if (!uids.has(e.uid)) return e;
+          const next = JSON.parse(JSON.stringify(e));
+          if (hasStrategy) {
+            next.strategy = { ...(next.strategy || {}), type: p.strategy };
+          }
+          if (hasPos) {
+            applyPositionSelectValue(next, p.position);
+          }
+          if (hasDepth) {
+            next.position = { ...(next.position || {}), depth: Math.max(0, parseInt(p.depth, 10) || 0) };
+          }
+          if (hasOrder) {
+            const ord = parseInt(p.order, 10) || 0;
+            next.position = { ...(next.position || {}), order: ord };
+            if ('order' in next) next.order = ord;
+          }
+          if (hasProb) {
+            next.probability = Math.max(0, Math.min(100, parseInt(p.probability, 10) || 0));
+          }
+          return next;
+        })
+      );
+      state.entries = await WB.getEntries(bookName);
+      state.batchParamOpen = false;
+      notify(`已批量更新 ${uids.size} 条条目的参数`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`批量改参数失败：${err.message}`, 'error');
+    }
+  }
+
+  async function runHomeEntrySearch() {
+    const q = (state.homeSearch || '').trim();
+    if (!q) {
+      notify('请先输入要搜索的条目标题、关键词或正文片段', 'warning');
+      return;
+    }
+    const qLower = q.toLowerCase();
+    state.homeEntrySearching = true;
+    state.homeEntrySearchQuery = q;
+    state.homeEntryResults = [];
+    renderModalContent(false);
+    try {
+      const books = state.allNames.length > 0 ? state.allNames : WB.getAllNames();
+      const hits = [];
+      const BATCH = 10;
+      for (let i = 0; i < books.length; i += BATCH) {
+        if (hits.length >= 80) break;
+        const chunk = books.slice(i, i + BATCH);
+        const resArr = await Promise.all(
+          chunk.map(async (bName) => {
+            try {
+              const list = await WB.getEntries(bName);
+              const localHits = [];
+              for (const e of list) {
+                const name = e.name || '';
+                const content = e.content || '';
+                const keys = Array.isArray(e.strategy?.keys) ? e.strategy.keys.join(', ') : '';
+                if (
+                  name.toLowerCase().includes(qLower) ||
+                  keys.toLowerCase().includes(qLower) ||
+                  content.toLowerCase().includes(qLower)
+                ) {
+                  const idx = content.toLowerCase().indexOf(qLower);
+                  const snippet =
+                    idx >= 0
+                      ? content.slice(Math.max(0, idx - 18), Math.min(content.length, idx + q.length + 34)).replace(/\s+/g, ' ')
+                      : content.slice(0, 56).replace(/\s+/g, ' ');
+                  localHits.push({
+                    bookName: bName,
+                    uid: e.uid,
+                    name: name || `(UID ${e.uid})`,
+                    enabled: Boolean(e.enabled),
+                    strategy: getEntryStrategyType(e),
+                    snippet,
+                  });
+                  if (localHits.length >= 20) break;
+                }
+              }
+              return localHits;
+            } catch {
+              return [];
+            }
+          })
+        );
+        for (const arr of resArr) {
+          for (const h of arr) {
+            hits.push(h);
+            if (hits.length >= 80) break;
+          }
+          if (hits.length >= 80) break;
+        }
+      }
+      state.homeEntryResults = hits;
+    } catch (err) {
+      notify(`全库搜索失败：${err.message}`, 'error');
+    } finally {
+      state.homeEntrySearching = false;
+      renderModalContent(false);
+    }
+  }
+
+  async function jumpToHomeEntry(bookName, uid) {
+    await openBook(bookName);
+    const found = state.entries.find((item) => item.uid === uid);
+    if (found) {
+      state.selectedEntryUid = found.uid;
+      const dKey = `${bookName}:${found.uid}`;
+      const savedDraft = state.unsavedDrafts[dKey];
+      state.singleDraftName = savedDraft ? savedDraft.name : found.name || '';
+      state.singleDraftContent = savedDraft ? savedDraft.content : found.content || '';
+      state.bookTab = 'replace';
+      state.replaceSubTab = 'single';
+      renderModalContent(false);
     }
   }
 
@@ -5048,6 +5536,8 @@
     if (subHost) {
       subHost.innerHTML = state.showChangelog
         ? renderChangelogModal()
+        : state.sameNameSync
+        ? renderSameNameSyncModal()
         : state.view === 'book' && state.previewModalUid != null
         ? renderEntryPreviewModal()
         : '';
@@ -5137,6 +5627,67 @@
       `;
     };
 
+    if (state.homeSearchScope === 'entry') {
+      return `
+        <div class="nnwb-search-row">
+          <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="toggle-home-search-scope" title="切换为搜世界书名">🔎 搜条目</button>
+          <input type="text" class="nnwb-input" id="nnwb-home-search" placeholder="输入标题 / 关键词 / 正文片段，点右侧搜索全库..." value="${escapeHtml(
+            state.homeSearch
+          )}" />
+          <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="run-home-entry-search">${
+            state.homeEntrySearching ? '搜索中...' : '搜索'
+          }</button>
+          ${
+            state.homeSearch
+              ? `<button type="button" class="nnwb-btn nnwb-btn-sm" data-action="clear-home-search" title="清空搜索">✕</button>`
+              : ''
+          }
+        </div>
+        <div class="nnwb-section">
+          <div class="nnwb-section-head" style="cursor:default;">
+            <span>🔎 全库条目搜索结果${state.homeEntrySearchQuery ? `：「${escapeHtml(state.homeEntrySearchQuery)}」（${state.homeEntryResults.length}${state.homeEntryResults.length >= 80 ? '+' : ''}）` : ''}</span>
+          </div>
+          <div class="nnwb-section-list">
+            ${
+              state.homeEntrySearching
+                ? `<div class="nnwb-empty">正在扫描全部世界书，请稍候...</div>`
+                : !state.homeEntrySearchQuery
+                ? `<div class="nnwb-empty">输入任意词后点击「搜索」或按回车，即可跨全部世界书定位条目并直达编辑</div>`
+                : state.homeEntryResults.length === 0
+                ? `<div class="nnwb-empty">全部世界书中未找到匹配条目</div>`
+                : state.homeEntryResults
+                    .map(
+                      (r) => `
+                        <div class="nnwb-row-wrap">
+                          <div class="nnwb-row">
+                            <div class="nnwb-row-main" style="cursor:pointer;" data-action="jump-home-entry" data-book="${escapeHtml(
+                              r.bookName
+                            )}" data-uid="${r.uid}">
+                              <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+                                <span class="nnwb-badge nnwb-badge-muted">${r.enabled ? '开' : '关'}</span>
+                                <span class="nnwb-badge ${r.strategy === 'constant' ? 'nnwb-badge-blue' : 'nnwb-badge-green'}">${
+                                  r.strategy === 'constant' ? '🔵' : r.strategy === 'selective' ? '🟢' : '🔗'
+                                }</span>
+                                <span class="nnwb-book-name">${escapeHtml(r.name)}</span>
+                              </div>
+                              <div class="nnwb-muted" style="margin-top:2px;">📖 ${escapeHtml(r.bookName)}${
+                                r.snippet ? ` · ${escapeHtml(r.snippet)}` : ''
+                              }</div>
+                            </div>
+                            <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-home-entry" data-book="${escapeHtml(
+                              r.bookName
+                            )}" data-uid="${r.uid}">直达</button>
+                          </div>
+                        </div>
+                      `
+                    )
+                    .join('')
+            }
+          </div>
+        </div>
+      `;
+    }
+
     if (hasSearch) {
       const personaOwnerMap = new Map(state.personaBooks.map((p) => [p.name, p.owners]));
       const matched = state.allNames.filter((n) => {
@@ -5148,6 +5699,7 @@
       const shown = matched.slice(0, state.allBooksLimit);
       return `
         <div class="nnwb-search-row">
+          <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="toggle-home-search-scope" title="切换为全库搜条目内容">📚 搜书名</button>
           <input type="text" class="nnwb-input" id="nnwb-home-search" placeholder="输入世界书名或人设名搜索..." value="${escapeHtml(
             state.homeSearch
           )}" />
@@ -5287,6 +5839,7 @@
     if (currentOnlyMode) {
       return `
         <div class="nnwb-search-row">
+          <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="toggle-home-search-scope" title="切换为全库搜条目内容">📚 搜书名</button>
           <input type="text" class="nnwb-input" id="nnwb-home-search" placeholder="搜索全部世界书或人设名（共 ${
             state.allNames.length
           } 本）..." value="" />
@@ -5315,6 +5868,7 @@
 
     return `
       <div class="nnwb-search-row">
+        <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="toggle-home-search-scope" title="切换为全库搜条目内容">📚 搜书名</button>
         <input type="text" class="nnwb-input" id="nnwb-home-search" placeholder="搜索世界书名或人设名（共 ${
           state.allNames.length
         } 本）..." value="" />
@@ -5817,6 +6371,7 @@
     )} tokens${isDirty ? ' · 未保存' : ''}</span>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="preview-modal-copy" data-uid="${e.uid}">📋 复制</button>
+              <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="open-samename-preview" data-uid="${e.uid}" title="同步覆盖其他世界书中的同名条目">🔄 同步同名</button>
               <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-edit" data-uid="${e.uid}">✏️ 精修</button>
               <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="inline-preview-save" data-uid="${
                 e.uid
@@ -6298,6 +6853,8 @@
     const filtered = state.entries.filter((e) => {
       if (state.entryFilter === 'on' && !e.enabled) return false;
       if (state.entryFilter === 'off' && e.enabled) return false;
+      if (state.entryFilter === 'constant' && getEntryStrategyType(e) !== 'constant') return false;
+      if (state.entryFilter === 'selective' && getEntryStrategyType(e) !== 'selective') return false;
       if (state.entryFilter === 'locked' && !lockedSet.has(e.uid)) return false;
       if (q && !(e.name || '').toLowerCase().includes(q) && !(e.content || '').toLowerCase().includes(q)) {
         return false;
@@ -6326,9 +6883,50 @@
             <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="batch-op" data-op="off" ${selCount === 0 ? 'disabled' : ''}>批量关</button>
             <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="batch-op" data-op="constant" ${selCount === 0 ? 'disabled' : ''}>🔵 蓝灯</button>
             <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="batch-op" data-op="selective" ${selCount === 0 ? 'disabled' : ''}>🟢 绿灯</button>
+            <button type="button" class="nnwb-btn nnwb-btn-sm ${state.batchParamOpen ? 'nnwb-btn-primary' : ''}" data-action="toggle-batch-param" ${selCount === 0 ? 'disabled' : ''}>⚙️ 批量改参数</button>
             <button type="button" class="nnwb-btn nnwb-btn-sm ${state.batchCopyOpen ? 'nnwb-btn-primary' : ''}" data-action="toggle-batch-copy" ${selCount === 0 ? 'disabled' : ''}>复制到其他书</button>
             <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-danger" data-action="batch-delete" ${selCount === 0 ? 'disabled' : ''}>批量删除</button>
           </div>
+          ${
+            state.batchParamOpen
+              ? (() => {
+                  const bp = state.batchParamDraft || {};
+                  return `
+                    <div style="display:flex; flex-direction:column; gap:6px; border-top:1px dashed var(--nn-border); padding-top:8px;">
+                      <div class="nnwb-muted">留空或选「不改」的项将保持原样，仅修改填写的项：</div>
+                      <div class="nnwb-settings-grid">
+                        <select class="nnwb-select" id="nnwb-bp-strategy">
+                          <option value="" ${!bp.strategy ? 'selected' : ''}>灯态：不改</option>
+                          <option value="constant" ${bp.strategy === 'constant' ? 'selected' : ''}>🔵 蓝灯</option>
+                          <option value="selective" ${bp.strategy === 'selective' ? 'selected' : ''}>🟢 绿灯</option>
+                          <option value="vectorized" ${bp.strategy === 'vectorized' ? 'selected' : ''}>🔗 向量</option>
+                        </select>
+                        <select class="nnwb-select" id="nnwb-bp-position">
+                          <option value="" ${!bp.position ? 'selected' : ''}>位置：不改</option>
+                          <option value="0" ${bp.position === '0' ? 'selected' : ''}>角色定义之前</option>
+                          <option value="1" ${bp.position === '1' ? 'selected' : ''}>角色定义之后</option>
+                          <option value="5" ${bp.position === '5' ? 'selected' : ''}>示例消息前</option>
+                          <option value="6" ${bp.position === '6' ? 'selected' : ''}>示例消息后</option>
+                          <option value="2" ${bp.position === '2' ? 'selected' : ''}>作者注释之前</option>
+                          <option value="3" ${bp.position === '3' ? 'selected' : ''}>作者注释之后</option>
+                          <option value="4_0" ${bp.position === '4_0' ? 'selected' : ''}>@D 系统深度</option>
+                          <option value="4_1" ${bp.position === '4_1' ? 'selected' : ''}>@D 用户深度</option>
+                          <option value="4_2" ${bp.position === '4_2' ? 'selected' : ''}>@D AI深度</option>
+                          <option value="7" ${bp.position === '7' ? 'selected' : ''}>➡ Outlet</option>
+                        </select>
+                        <input type="number" class="nnwb-input" id="nnwb-bp-depth" placeholder="深度(不改)" value="${escapeHtml(bp.depth ?? '')}" style="width:86px; padding:4px 7px; font-size:12px;" />
+                        <input type="number" class="nnwb-input" id="nnwb-bp-order" placeholder="顺序(不改)" value="${escapeHtml(bp.order ?? '')}" style="width:86px; padding:4px 7px; font-size:12px;" />
+                        <input type="number" class="nnwb-input" id="nnwb-bp-prob" placeholder="概率%(不改)" value="${escapeHtml(bp.probability ?? '')}" style="width:94px; padding:4px 7px; font-size:12px;" />
+                      </div>
+                      <div class="nnwb-toolbar" style="justify-content:flex-end;">
+                        <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="toggle-batch-param">取消</button>
+                        <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="apply-batch-param">⚡ 应用到已选 ${selCount} 条</button>
+                      </div>
+                    </div>
+                  `;
+                })()
+              : ''
+          }
           <div class="nnwb-toolbar">
             <button type="button" class="nnwb-btn nnwb-btn-sm ${state.batchNewFolderOpen ? 'nnwb-btn-primary' : ''}" data-action="toggle-batch-new-folder" ${
               selCount === 0 ? 'disabled' : ''
@@ -6726,6 +7324,8 @@
             ['all', '全部'],
             ['on', '已开启'],
             ['off', '已关闭'],
+            ['constant', '🔵 蓝灯'],
+            ['selective', '🟢 绿灯'],
             ['locked', '🔒 常驻锁定'],
           ]
             .map(
@@ -6861,7 +7461,10 @@
             }
             <button type="button" class="nnwb-btn" data-action="single-copy-text">📋 复制正文</button>
           </div>
-          <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="single-save">💾 保存覆盖</button>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="nnwb-btn" data-action="open-samename-single" title="同步覆盖其他世界书中的同名条目">🔄 同步同名</button>
+            <button type="button" class="nnwb-btn nnwb-btn-primary" data-action="single-save">💾 保存覆盖</button>
+          </div>
         </div>
       </div>
     `;
@@ -7601,6 +8204,7 @@
             ['serif', '📖 优雅衬线'],
             ['round', '🫧 柔和圆体'],
             ['mono', '⌨️ 等宽对齐'],
+            ['local', '📁 本地字体文件'],
             ['custom', '🌐 URL 导入字体'],
           ]
             .map(
@@ -7611,6 +8215,32 @@
             )
             .join('')}
         </div>
+        ${
+          state.store.fontPreset === 'local'
+            ? `<div style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+                <div class="nnwb-toolbar">
+                  <button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-primary" data-action="pick-local-font">📁 选择 .ttf / .otf / .woff2 字体</button>
+                  ${
+                    state.store.localFontName
+                      ? `<button type="button" class="nnwb-btn nnwb-btn-sm nnwb-btn-danger" data-action="clear-local-font">🗑️ 清除字体</button>`
+                      : ''
+                  }
+                  <input type="file" id="nnwb-local-font-file" accept=".ttf,.otf,.woff2,.woff,font/ttf,font/otf,font/woff2,font/woff" style="display:none;" />
+                </div>
+                <div class="nnwb-muted">${
+                  state.store.localFontName
+                    ? `当前已载入：<b>${escapeHtml(state.store.localFontName)}</b>（${
+                        state.store.localFontSize > 0
+                          ? state.store.localFontSize >= 1048576
+                            ? `${(state.store.localFontSize / 1048576).toFixed(2)} MB`
+                            : `${Math.max(1, Math.round(state.store.localFontSize / 1024))} KB`
+                          : '本地缓存'
+                      }，存于浏览器大容量本地库，刷新不丢）`
+                    : '直接从手机或电脑选择 .ttf / .otf / .woff2 字体文件即可生效，不占用普通设置缓存。'
+                }</div>
+              </div>`
+            : ''
+        }
         ${
           state.store.fontPreset === 'custom'
             ? `<div style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
@@ -7888,6 +8518,8 @@
         state.entries.forEach((item) => {
           if (state.entryFilter === 'on' && !item.enabled) return;
           if (state.entryFilter === 'off' && item.enabled) return;
+          if (state.entryFilter === 'constant' && getEntryStrategyType(item) !== 'constant') return;
+          if (state.entryFilter === 'selective' && getEntryStrategyType(item) !== 'selective') return;
           if (state.entryFilter === 'locked' && !lockedSet.has(item.uid)) return;
           if (q && !(item.name || '').toLowerCase().includes(q) && !(item.content || '').toLowerCase().includes(q)) return;
           state.batchSelectedUids.add(item.uid);
@@ -8400,12 +9032,66 @@
         renderModalContent(true);
       } else if (action === 'set-font-preset') {
         const val = target.dataset.val;
-        if (['default', 'serif', 'round', 'mono', 'custom'].includes(val)) {
+        if (['default', 'serif', 'round', 'mono', 'local', 'custom'].includes(val)) {
           state.store.fontPreset = val;
           saveStore();
           applyCustomFontAndCss();
           renderModalContent(true);
         }
+      } else if (action === 'pick-local-font') {
+        root.querySelector('#nnwb-local-font-file')?.click();
+      } else if (action === 'clear-local-font') {
+        clearLocalFontFile();
+      } else if (action === 'open-samename-preview') {
+        openSameNameSyncModal(Number(target.dataset.uid), 'preview');
+      } else if (action === 'open-samename-single') {
+        if (state.selectedEntryUid != null) openSameNameSyncModal(state.selectedEntryUid, 'single');
+      } else if (action === 'close-samename') {
+        state.sameNameSync = null;
+        renderModalContent(true);
+      } else if (action === 'close-samename-backdrop') {
+        if (e.target === target) {
+          state.sameNameSync = null;
+          renderModalContent(true);
+        }
+      } else if (action === 'toggle-samename-item') {
+        const k = target.dataset.key;
+        if (state.sameNameSync && k) {
+          if (state.sameNameSync.selectedBooks.has(k)) state.sameNameSync.selectedBooks.delete(k);
+          else state.sameNameSync.selectedBooks.add(k);
+          renderModalContent(true);
+        }
+      } else if (action === 'samename-select-all') {
+        if (state.sameNameSync) {
+          state.sameNameSync.matches.forEach((m) => state.sameNameSync.selectedBooks.add(`${m.bookName}::${m.uid}`));
+          renderModalContent(true);
+        }
+      } else if (action === 'samename-select-none') {
+        if (state.sameNameSync) {
+          state.sameNameSync.selectedBooks.clear();
+          renderModalContent(true);
+        }
+      } else if (action === 'confirm-samename-sync') {
+        executeSameNameSync();
+      } else if (action === 'toggle-batch-param') {
+        state.batchParamOpen = !state.batchParamOpen;
+        if (state.batchParamOpen) {
+          state.batchParamDraft = { strategy: '', position: '', depth: '', order: '', probability: '' };
+        }
+        renderModalContent(true);
+      } else if (action === 'apply-batch-param') {
+        applyBatchParamUpdate();
+      } else if (action === 'toggle-home-search-scope') {
+        state.homeSearchScope = state.homeSearchScope === 'entry' ? 'book' : 'entry';
+        if (state.homeSearchScope === 'book') {
+          state.homeEntryResults = [];
+          state.homeEntrySearchQuery = '';
+        }
+        renderModalContent(false);
+      } else if (action === 'run-home-entry-search') {
+        runHomeEntrySearch();
+      } else if (action === 'jump-home-entry') {
+        jumpToHomeEntry(target.dataset.book, Number(target.dataset.uid));
       } else if (action === 'apply-custom-font') {
         state.store.fontPreset = 'custom';
         saveStore();
@@ -8635,7 +9321,19 @@
       });
     };
 
-    bindSearch('nnwb-home-search', 'homeSearch', false);
+    if (state.homeSearchScope === 'entry') {
+      const hs = root.querySelector('#nnwb-home-search');
+      if (hs) {
+        hs.addEventListener('focus', (e) => {
+          if (Date.now() < state.suppressInputUntil) e.target.blur();
+        });
+        hs.addEventListener('input', (e) => {
+          state.homeSearch = e.target.value;
+        });
+      }
+    } else {
+      bindSearch('nnwb-home-search', 'homeSearch', false);
+    }
     bindSearch('nnwb-entry-search', 'entrySearch', false);
     bindSearch('nnwb-preset-entry-search', 'presetEntrySearch', false);
     bindSearch('nnwb-copy-target-search', 'copyTargetSearch', true);
@@ -8718,6 +9416,34 @@
     root.querySelector('#nnwb-custom-font-url')?.addEventListener('input', (e) => {
       state.store.customFontUrl = e.target.value;
     });
+    root.querySelector('#nnwb-local-font-file')?.addEventListener('change', (e) => {
+      const f = e.target.files?.[0];
+      if (f) saveLocalFontFile(f);
+      e.target.value = '';
+    });
+    root.querySelector('#nnwb-samename-meta')?.addEventListener('change', (e) => {
+      if (state.sameNameSync) state.sameNameSync.syncMeta = Boolean(e.target.checked);
+    });
+    root.querySelector('#nnwb-bp-strategy')?.addEventListener('change', (e) => {
+      state.batchParamDraft.strategy = e.target.value;
+    });
+    root.querySelector('#nnwb-bp-position')?.addEventListener('change', (e) => {
+      state.batchParamDraft.position = e.target.value;
+    });
+    root.querySelector('#nnwb-bp-depth')?.addEventListener('input', (e) => {
+      state.batchParamDraft.depth = e.target.value;
+    });
+    root.querySelector('#nnwb-bp-order')?.addEventListener('input', (e) => {
+      state.batchParamDraft.order = e.target.value;
+    });
+    root.querySelector('#nnwb-bp-prob')?.addEventListener('input', (e) => {
+      state.batchParamDraft.probability = e.target.value;
+    });
+    if (state.homeSearchScope === 'entry') {
+      root.querySelector('#nnwb-home-search')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') runHomeEntrySearch();
+      });
+    }
     root.querySelector('#nnwb-custom-font-name')?.addEventListener('input', (e) => {
       state.store.customFontName = e.target.value;
     });
@@ -9001,6 +9727,7 @@
   function init() {
     injectStyles();
     applyCustomFontAndCss();
+    if (state.store.fontPreset === 'local') loadLocalFontFromDb();
     mountEntryButtons();
 
     let retries = 0;
