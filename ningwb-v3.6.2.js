@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.6.1';
+  const VERSION = '3.6.2';
   const SUITE_PLUGIN_ID = 'nnwb';
   const SHARED_FONT_DB_NAME = 'ning_shared_fonts_db';
   const SHARED_FONT_STORE_NAME = 'fonts';
@@ -69,6 +69,15 @@
   }
 
   const CHANGELOG = [
+    {
+      ver: 'v3.6.2',
+      items: [
+        '预览弹窗「↩ 还原」按钮改为始终渲染，打开干净条目后误删正文也可随时一键还原',
+        '导入世界书选择「覆盖同名世界书」时优先调用 replaceWorldbook 并校验返回值，防止覆盖失败无提示',
+        '关闭悬浮球时自动调用 unregisterFabSlot() 让出全家桶悬浮占位；热重载 cleanup 补全清理 floatIdleTimer',
+        'openBook 序号守卫前移至 flushEntryPatches 之前并在 catch/finally 拦截过期请求；全家桶快捷跳转先检测目标插件已安装再关闭当前面板',
+      ],
+    },
     {
       ver: 'v3.6.1',
       items: [
@@ -524,17 +533,30 @@
       throw new Error('未检测到酒馆助手 getWorldbook 接口');
     },
 
-    async createBook(bookName, entries) {
+    async createBook(bookName, entries, { overwrite = false } = {}) {
       const th = getTH();
+      if (overwrite && typeof th.replaceWorldbook === 'function') {
+        const res = await th.replaceWorldbook(bookName, entries);
+        if (res === false) {
+          throw new Error('酒馆助手覆盖世界书失败（replaceWorldbook 返回 false）');
+        }
+        return true;
+      }
       if (typeof th.createWorldbook === 'function') {
-        await th.createWorldbook(bookName, entries);
+        const res = await th.createWorldbook(bookName, entries);
+        if (res === false) {
+          throw new Error('酒馆助手新建世界书失败（createWorldbook 返回 false）');
+        }
         return true;
       }
       if (typeof th.replaceWorldbook === 'function') {
-        await th.replaceWorldbook(bookName, entries);
+        const res = await th.replaceWorldbook(bookName, entries);
+        if (res === false) {
+          throw new Error('酒馆助手写入世界书失败（replaceWorldbook 返回 false）');
+        }
         return true;
       }
-      throw new Error('当前酒馆助手版本不支持新建世界书接口');
+      throw new Error('当前酒馆助手版本不支持新建或覆盖世界书接口');
     },
 
     async updateEntries(bookName, updater) {
@@ -1980,6 +2002,9 @@
       applyFloatingPosition(btn);
       bindFloatingDrag(btn);
       DOC.body.appendChild(btn);
+    } else {
+      clearTimeout(floatIdleTimer);
+      unregisterFabSlot();
     }
   }
 
@@ -2240,8 +2265,9 @@
   }
 
   async function openBook(bookName, initialTab = 'presets') {
-    await flushEntryPatches();
     const mySeq = ++bookLoadSeq;
+    await flushEntryPatches();
+    if (mySeq !== bookLoadSeq) return;
     state.currentBook = bookName;
     state.view = 'book';
     state.bookTab = initialTab || 'presets';
@@ -2275,9 +2301,11 @@
         state.singleDraftContent = '';
       }
     } catch (err) {
+      if (mySeq !== bookLoadSeq) return;
       notify(`读取世界书失败：${err.message}`, 'error');
       state.entries = [];
     } finally {
+      if (mySeq !== bookLoadSeq) return;
       state.loading = false;
       renderModalContent(false);
     }
@@ -4691,14 +4719,20 @@
         notify(`已追加导入 ${importedEntries.length} 条到「${target}」`, 'success');
       } else {
         const name = (state.wbImportName || '').trim() || `导入世界书_${new Date().toISOString().slice(0, 10)}`;
-        if (state.allNames.includes(name)) {
+        const exists = state.allNames.includes(name);
+        if (exists) {
           if (!WIN.confirm(`世界书「${name}」已存在，确定覆盖它吗？（若想追加请切换为“追加到已有世界书”）`)) {
             return;
           }
         }
         syncDisplayIndices(importedEntries);
-        await WB.createBook(name, importedEntries);
-        notify(`已成功导入新世界书「${name}」（${importedEntries.length} 条）`, 'success');
+        await WB.createBook(name, importedEntries, { overwrite: exists });
+        notify(
+          exists
+            ? `已成功覆盖世界书「${name}」（${importedEntries.length} 条）`
+            : `已成功导入新世界书「${name}」（${importedEntries.length} 条）`,
+          'success'
+        );
       }
       state.showWbImport = false;
       state.wbImportRaw = '';
@@ -5915,35 +5949,61 @@
   }
 
   function jumpToNingSuitePlugin(target) {
-    state.showSuiteJumper = false;
-    const tryClick = (selectors) => {
+    const findClickTarget = (selectors) => {
       for (const sel of selectors) {
         const el = DOC.querySelector(sel);
-        if (el && typeof el.click === 'function') {
-          el.click();
-          return true;
-        }
+        if (el && typeof el.click === 'function') return el;
       }
-      return false;
+      return null;
     };
-    if (target === 'persona') {
-      closeModal(false);
-      if (typeof WIN.__NNPS_OPEN__ === 'function') { WIN.__NNPS_OPEN__(); return; }
-      if (typeof WIN.__NNPS_BRIDGE__?.open === 'function') { WIN.__NNPS_BRIDGE__.open(); return; }
-      if (tryClick(['#nnps-float-btn', '#nnps-wand-btn', '[id*="nnps"][id*="btn"]'])) return;
-      notify('未检测到已启用的「宁宁人设工坊」插件', 'warning');
-    } else if (target === 'preset') {
-      closeModal(false);
-      if (typeof WIN.__NNPRESET_OPEN__ === 'function') { WIN.__NNPRESET_OPEN__(); return; }
-      if (typeof WIN.__NNPRESET_BRIDGE__?.open === 'function') { WIN.__NNPRESET_BRIDGE__.open(); return; }
-      if (tryClick(['#nnpreset-float-btn', '#nnpreset-wand-btn', '[id*="nnpreset"][id*="btn"]', '[id*="nnpr"][id*="btn"]'])) return;
-      notify('未检测到已启用的「宁宁预设缝合助手」插件', 'warning');
-    } else if (target === 'fuben') {
-      closeModal(false);
-      if (typeof WIN.__NNFB_OPEN__ === 'function') { WIN.__NNFB_OPEN__(); return; }
-      if (typeof WIN.__NNFB_BRIDGE__?.open === 'function') { WIN.__NNFB_BRIDGE__.open(); return; }
-      if (tryClick(['#nnfb-float-btn', '#nnfb-wand-btn', '[id*="nnfb"][id*="btn"]'])) return;
-      notify('未检测到已启用的「宁宁无限流副本工坊」插件', 'warning');
+    const targets = {
+      persona: {
+        label: '宁宁人设工坊',
+        openFn: () =>
+          typeof WIN.__NNPS_OPEN__ === 'function'
+            ? () => WIN.__NNPS_OPEN__()
+            : typeof WIN.__NNPS_BRIDGE__?.open === 'function'
+              ? () => WIN.__NNPS_BRIDGE__.open()
+              : null,
+        selectors: ['#nnps-float-btn', '#nnps-wand-btn', '[id*="nnps"][id*="btn"]'],
+      },
+      preset: {
+        label: '宁宁预设缝合助手',
+        openFn: () =>
+          typeof WIN.__NNPRESET_OPEN__ === 'function'
+            ? () => WIN.__NNPRESET_OPEN__()
+            : typeof WIN.__NNPRESET_BRIDGE__?.open === 'function'
+              ? () => WIN.__NNPRESET_BRIDGE__.open()
+              : null,
+        selectors: ['#nnpreset-float-btn', '#nnpreset-wand-btn', '[id*="nnpreset"][id*="btn"]', '[id*="nnpr"][id*="btn"]'],
+      },
+      fuben: {
+        label: '宁宁无限流副本工坊',
+        openFn: () =>
+          typeof WIN.__NNFB_OPEN__ === 'function'
+            ? () => WIN.__NNFB_OPEN__()
+            : typeof WIN.__NNFB_BRIDGE__?.open === 'function'
+              ? () => WIN.__NNFB_BRIDGE__.open()
+              : null,
+        selectors: ['#nnfb-float-btn', '#nnfb-wand-btn', '[id*="nnfb"][id*="btn"]'],
+      },
+    };
+    const cfg = targets[target];
+    if (!cfg) return;
+    const directOpener = cfg.openFn();
+    const clickEl = directOpener ? null : findClickTarget(cfg.selectors);
+    if (!directOpener && !clickEl) {
+      state.showSuiteJumper = false;
+      renderModalContent(false);
+      notify(`未检测到已启用的「${cfg.label}」插件`, 'warning');
+      return;
+    }
+    state.showSuiteJumper = false;
+    closeModal(false);
+    if (directOpener) {
+      directOpener();
+    } else if (clickEl) {
+      clickEl.click();
     }
   }
 
@@ -7569,11 +7629,7 @@
       curText
     )} tokens${isDirty ? ' · 未保存' : ''}</span>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              ${
-                isDirty
-                  ? `<button type="button" class="nnwb-btn nnwb-btn-sm" data-action="preview-modal-revert" data-uid="${e.uid}" title="还原为上次保存的正文与标题">↩ 还原</button>`
-                  : ''
-              }
+              <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="preview-modal-revert" data-uid="${e.uid}" title="还原为上次保存的正文与标题">↩ 还原</button>
               <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="preview-modal-copy" data-uid="${e.uid}">📋 复制</button>
               <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="open-samename-preview" data-uid="${e.uid}" title="同步覆盖其他世界书中的同名条目">🔄 同步同名</button>
               <button type="button" class="nnwb-btn nnwb-btn-sm" data-action="jump-edit" data-uid="${e.uid}">✏️ 精修</button>
@@ -11288,6 +11344,7 @@
     const cleanup = () => {
       try { clearInterval(timer); } catch {}
       try { clearTimeout(inlineSaveTimer); } catch {}
+      try { clearTimeout(floatIdleTimer); } catch {}
       try { WIN.removeEventListener('resize', onResizeFab); } catch {}
       try { WIN.removeEventListener(SHARED_SUITE_EVENT, onSuiteSync); } catch {}
       try { WIN.removeEventListener('storage', onSuiteStorage); } catch {}
